@@ -82,7 +82,7 @@ struct NewSheet: View {
                 Button("Cancel") { dismiss() }
                     .font(Theme.ui(16))
                     .foregroundStyle(Theme.textChip)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: Theme.px(44), minHeight: Theme.px(44))
                     .padding(.horizontal, 10)
                     .buttonStyle(.plain)
                 Spacer()
@@ -93,7 +93,7 @@ struct NewSheet: View {
             }
             .padding(2)
             .background(Theme.bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color(hex: 0x262B34), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.fieldBorder, lineWidth: 1))
         }
         .padding(.horizontal, 8)
         .padding(.top, 14)
@@ -108,10 +108,10 @@ struct NewSheet: View {
                 .font(Theme.ui(14, weight: .semibold))
                 .foregroundStyle(kind == value ? Theme.textStrong : Theme.textMeta)
                 .padding(.horizontal, 18)
-                .frame(height: 32)
+                .frame(height: Theme.px(32))
                 .background(kind == value ? Theme.border : Color.clear,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .frame(minHeight: 44)
+                .frame(minHeight: Theme.px(44))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -137,12 +137,12 @@ struct NewSheet: View {
                 }
                 Spacer(minLength: 6)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: Theme.px(13), weight: .semibold))
                     .foregroundStyle(Theme.textMeta)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .frame(minHeight: 60)
+            .frame(minHeight: Theme.px(60))
             .background(Theme.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.border, lineWidth: 1))
             .contentShape(Rectangle())
@@ -196,8 +196,8 @@ struct NewSheet: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6)
         }
-        .frame(minHeight: 150)
-        .background(Color(hex: 0x0F1114), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(minHeight: Theme.px(150))
+        .background(Theme.well, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.border, lineWidth: 1))
         .accessibilityLabel(kind == .chat ? "Task for Claude on \(project?.name ?? "")" : "Note for \(project?.name ?? "")")
     }
@@ -230,7 +230,7 @@ struct NewSheet: View {
                 ChipLabel(title: "Project notes", isOn: withNotes) {
                     if withNotes {
                         Image(systemName: "checkmark")
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: Theme.px(12), weight: .bold))
                     }
                 }
             }

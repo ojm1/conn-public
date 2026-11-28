@@ -395,6 +395,13 @@ final class AppModel: ObservableObject {
         return (path, failure)
     }
 
+    /// Any file's path on the chat's server, or the reason it did not go.
+    func uploadFile(_ ref: ChatRef, data: Data, name: String) async -> (path: String?, error: String?) {
+        var path: String?
+        let failure = await run { api in path = try await api.uploadFile(ref, data: data, name: name) }
+        return (path, failure)
+    }
+
     func interrupt(_ ref: ChatRef) async -> String? {
         await run { api in try await api.interrupt(ref) }
     }

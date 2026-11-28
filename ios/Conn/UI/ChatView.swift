@@ -1,5 +1,6 @@
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
 import UIKit
 
 /// One chat (iOSChat mockup): state, title, host and waiting time; the user's
@@ -15,6 +16,8 @@ struct ChatView: View {
     @State private var loadError: String?
     @State private var replyText = ""
     @State private var picked: [PhotosPickerItem] = []
+    @State private var choosingPhotos = false
+    @State private var choosingFiles = false
     @State private var attachments: [Attachment] = []
     @State private var sending = false
     @State private var answering = false
@@ -50,8 +53,8 @@ struct ChatView: View {
                     toggleStar()
                 } label: {
                     Image(systemName: (chat?.starred ?? false) ? "star.fill" : "star")
-                        .foregroundStyle(Color(hex: 0xE3E7ED))
-                        .frame(width: 44, height: 44)
+                        .foregroundStyle(Theme.textBright)
+                        .frame(width: Theme.px(44), height: Theme.px(44))
                 }
                 .disabled(chat == nil || chat?.offline == true)
                 .accessibilityLabel((chat?.starred ?? false) ? "Unstar chat" : "Star chat")
@@ -310,7 +313,7 @@ struct ChatView: View {
             HStack(spacing: 10) {
                 Text("Open preview")
                     .font(Theme.ui(14.5, weight: .medium))
-                    .foregroundStyle(Color(hex: 0xE3E7ED))
+                    .foregroundStyle(Theme.textBright)
                     .lineLimit(1)
                 Spacer(minLength: 6)
                 Text(displayHost(url))
@@ -318,11 +321,11 @@ struct ChatView: View {
                     .foregroundStyle(Theme.textMeta)
                     .lineLimit(1)
                 Image(systemName: "arrow.up.right.square")
-                    .font(.system(size: 14))
-                    .foregroundStyle(Color(hex: 0xE3E7ED))
+                    .font(.system(size: Theme.px(14)))
+                    .foregroundStyle(Theme.textBright)
             }
             .padding(.horizontal, 12)
-            .frame(height: 44)
+            .frame(height: Theme.px(44))
             .background(Theme.raised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.selectedRing, lineWidth: 1))
         }
@@ -414,12 +417,12 @@ struct ChatView: View {
         Button(action: action) {
             Text(title)
                 .font(Theme.ui(14))
-                .foregroundStyle(Color(hex: 0xD0D5DE))
+                .foregroundStyle(Theme.textSoft)
                 .padding(.horizontal, 14)
-                .frame(height: 36)
+                .frame(height: Theme.px(36))
                 .background(Theme.surface2, in: Capsule())
                 .overlay(Capsule().stroke(Theme.border, lineWidth: 1))
-                .frame(minHeight: 44)
+                .frame(minHeight: Theme.px(44))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -432,10 +435,8 @@ struct ChatView: View {
             HStack(spacing: 8) {
                 ForEach(attachments) { item in
                     ZStack(alignment: .topTrailing) {
-                        Image(uiImage: item.thumb)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 58, height: 58)
+                        thumbnail(item)
+                            .frame(width: Theme.px(58), height: Theme.px(58))
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay {
                                 if item.path == nil && item.error == nil {
@@ -451,13 +452,13 @@ struct ChatView: View {
                             attachments.removeAll { $0.id == item.id }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 18))
+                                .font(.system(size: Theme.px(18)))
                                 .symbolRenderingMode(.palette)
                                 .foregroundStyle(.white, .black.opacity(0.6))
                         }
                         .buttonStyle(.plain)
                         .offset(x: 6, y: -6)
-                        .accessibilityLabel("Remove image")
+                        .accessibilityLabel("Remove \(item.name.isEmpty ? "image" : item.name)")
                     }
                 }
             }
@@ -466,17 +467,57 @@ struct ChatView: View {
         }
     }
 
+    @ViewBuilder
+    private func thumbnail(_ item: Attachment) -> some View {
+        if let thumb = item.thumb {
+            Image(uiImage: thumb)
+                .resizable()
+                .scaledToFill()
+        } else {
+            VStack(spacing: 3) {
+                Image(systemName: "doc")
+                    .font(.system(size: Theme.px(18)))
+                    .foregroundStyle(Theme.textSecondary)
+                Text(item.name)
+                    .font(Theme.ui(10))
+                    .foregroundStyle(Theme.textMeta)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 3)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Theme.surface2)
+        }
+    }
+
     private var replyBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            PhotosPicker(selection: $picked, maxSelectionCount: 4, matching: .images) {
+            Menu {
+                Button { choosingPhotos = true } label: {
+                    Label("Photos", systemImage: "photo.on.rectangle")
+                }
+                Button { choosingFiles = true } label: {
+                    Label("Files", systemImage: "folder")
+                }
+            } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Color(hex: 0xD0D5DE))
-                    .frame(width: 44, height: 44)
+                    .font(.system(size: Theme.px(18), weight: .semibold))
+                    .foregroundStyle(Theme.textSoft)
+                    .frame(width: Theme.px(44), height: Theme.px(44))
                     .background(Circle().fill(Theme.surface2))
             }
+            .buttonStyle(.plain)
             .disabled(chat == nil || chat?.offline == true)
-            .accessibilityLabel("Add images")
+            .accessibilityLabel("Attach photos or files")
+            .photosPicker(isPresented: $choosingPhotos, selection: $picked,
+                          maxSelectionCount: 4, matching: .images)
+            .fileImporter(isPresented: $choosingFiles, allowedContentTypes: [.item],
+                          allowsMultipleSelection: true) { result in
+                switch result {
+                case .success(let urls): for url in urls.prefix(8) { attachFile(url) }
+                case .failure: actionError = "Those files could not be opened"
+                }
+            }
             .onChange(of: picked) { _, items in
                 guard !items.isEmpty else { return }
                 picked = []
@@ -492,7 +533,7 @@ struct ChatView: View {
                 .focused($replyFocused)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
-                .frame(minHeight: 44)
+                .frame(minHeight: Theme.px(44))
                 .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Theme.border, lineWidth: 1))
 
@@ -641,6 +682,36 @@ struct ChatView: View {
         }
     }
 
+    /// A file from the Files picker (Finder, on the Mac), sent as it is --
+    /// a PDF, a log, a zip -- and named in the reply by its path on the
+    /// chat's server, like a photo.
+    private func attachFile(_ url: URL) {
+        let opened = url.startAccessingSecurityScopedResource()
+        defer { if opened { url.stopAccessingSecurityScopedResource() } }
+        let name = url.lastPathComponent
+        guard let data = try? Data(contentsOf: url) else {
+            actionError = "\(name) could not be read"
+            return
+        }
+        guard data.count <= Attachment.maxBytes else {
+            actionError = "\(name) is over 10 MB"
+            return
+        }
+        let thumb = Attachment.jpeg(from: data, maxSide: 200).flatMap { UIImage(data: $0) }
+        let entry = Attachment(thumb: thumb, name: name)
+        attachments.append(entry)
+        Task {
+            let got = await model.uploadFile(ref, data: data, name: name)
+            guard let index = attachments.firstIndex(where: { $0.id == entry.id }) else { return }
+            if let path = got.path {
+                attachments[index].path = path
+            } else {
+                attachments[index].error = got.error ?? "not sent"
+                actionError = "\(name) not sent: \(got.error ?? "no answer")"
+            }
+        }
+    }
+
     private func answer(_ chat: Chat, _ option: PermissionOption) {
         answering = true
         actionError = nil
@@ -683,10 +754,14 @@ private struct OptionStyle: ViewModifier {
 }
 
 
-/// An image on its way into a reply.
+/// An image or file on its way into a reply.
 struct Attachment: Identifiable {
+    /// The agent's limit for one file.
+    static let maxBytes = 10 * 1024 * 1024
+
     let id = UUID()
-    let thumb: UIImage
+    var thumb: UIImage?
+    var name: String = ""
     var path: String?
     var error: String?
 

@@ -14,6 +14,7 @@ struct HostsTab: View {
 struct HostsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var confirmUnpair = false
+    @State private var shell: ShellTarget?
 
     var body: some View {
         List {
@@ -23,9 +24,15 @@ struct HostsView: View {
 
             Section {
                 ForEach(model.hosts) { host in
-                    row(host)
-                        .listRowBackground(Theme.list)
-                        .listRowSeparatorTint(Theme.divider)
+                    Button {
+                        shell = ShellTarget(host: host.host)
+                    } label: {
+                        row(host)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(host.state != .up)
+                    .listRowBackground(Theme.list)
+                    .listRowSeparatorTint(Theme.divider)
                 }
                 if model.hosts.isEmpty && model.loaded {
                     Text("No servers")
@@ -63,6 +70,9 @@ struct HostsView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.bg)
         .tabTitle("Hosts")
+        .fullScreenCover(item: $shell) { target in
+            TerminalScreen(host: target.host)
+        }
         .refreshable { await model.refresh(force: true) }
         .confirmationDialog("Unpair this device?", isPresented: $confirmUnpair, titleVisibility: .visible) {
             Button("Unpair", role: .destructive) {
@@ -96,8 +106,15 @@ struct HostsView: View {
                     .font(Theme.mono(12))
                     .foregroundStyle(Theme.textSecondary)
             }
+            if host.state == .up {
+                Image(systemName: "terminal")
+                    .font(.system(size: Theme.px(14), weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .accessibilityLabel("Open a shell")
+            }
         }
-        .frame(minHeight: 44)
+        .frame(minHeight: Theme.px(44))
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
 
@@ -114,7 +131,7 @@ struct HostsView: View {
                 .truncationMode(.middle)
                 .textSelection(.enabled)
         }
-        .frame(minHeight: 44)
+        .frame(minHeight: Theme.px(44))
         .listRowBackground(Theme.list)
     }
 
@@ -138,4 +155,11 @@ struct HostsView: View {
         case .dark: return "not answering"
         }
     }
+}
+
+
+/// A server to open a shell on.
+struct ShellTarget: Identifiable {
+    let host: String
+    var id: String { host }
 }

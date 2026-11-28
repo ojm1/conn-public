@@ -91,7 +91,7 @@ struct PairingView: View {
             Text(title)
                 .font(Theme.ui(13, weight: .semibold))
                 .foregroundStyle(Theme.textMeta)
-            TextField("", text: text, prompt: Text(placeholder).foregroundColor(Color(hex: 0x5A6170)))
+            TextField("", text: text, prompt: Text(placeholder).foregroundColor(Theme.fieldPrompt))
                 .font(mono ? Theme.mono(17) : Theme.ui(17))
                 .foregroundStyle(Theme.textStrong)
                 .keyboardType(keyboard)

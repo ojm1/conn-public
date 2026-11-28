@@ -64,6 +64,27 @@ project. There are no packages. Set your team under Signing, then run on a
 device: the first request makes iOS ask for Local Network access, which the
 app needs.
 
+### On a Mac
+
+The same target builds as a Mac app (Mac Catalyst, "Optimize for Mac"),
+signed to run locally -- no team, no profile, no Keychain -- so it builds over
+plain ssh and does not expire after 7 days the way the free iPhone signing
+does:
+
+```sh
+xcodebuild -project Conn.xcodeproj -scheme Conn -configuration Release \
+  -destination 'generic/platform=macOS,variant=Mac Catalyst' \
+  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
+  PROVISIONING_PROFILE_SPECIFIER= build
+```
+
+Zip it with `ditto -c -k --keepParent Conn.app Conn-mac.zip`. On another Mac,
+Gatekeeper stops an app signed this way the first time: open it, then System
+Settings › Privacy & Security › Open Anyway. The pairing goes in the login
+keychain there (`PairingStore`), and it pairs like a phone: one code each.
+The menu bar has New Chat (⌘N), New Note (⇧⌘N), Chats/Notes/Hosts (⌘1-3) and
+Refresh (⌘R).
+
 ## Layout
 
 ```

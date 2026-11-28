@@ -20,9 +20,18 @@ enum PairingStore {
     private static let account = "pairing"
 
     private static var baseQuery: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account]
+        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: account]
+        #if targetEnvironment(macCatalyst)
+        // The Mac build is signed to run locally, with no provisioning
+        // profile, so it has no keychain access group -- which the data
+        // protection keychain Catalyst uses by default requires (-34018).
+        // The login keychain needs none, and still keeps the item to this
+        // Mac and this app.
+        query[kSecUseDataProtectionKeychain as String] = false
+        #endif
+        return query
     }
 
     static func load() -> Pairing? {
@@ -41,7 +50,9 @@ enum PairingStore {
         SecItemDelete(baseQuery as CFDictionary)
         var item = baseQuery
         item[kSecValueData as String] = data
+        #if !targetEnvironment(macCatalyst)
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        #endif
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 

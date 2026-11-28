@@ -58,11 +58,11 @@ struct NotesView: View {
                     model.compose = ComposeRequest(kind: .note, project: model.notesProject)
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 17, weight: .bold))
+                        .font(.system(size: Theme.px(17), weight: .bold))
                         .foregroundStyle(Theme.onPrimary)
-                        .frame(width: 36, height: 36)
+                        .frame(width: Theme.px(36), height: Theme.px(36))
                         .background(Circle().fill(Theme.primary))
-                        .frame(width: 44, height: 44)
+                        .frame(width: Theme.px(44), height: Theme.px(44))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -107,14 +107,14 @@ struct NotesView: View {
                             } label: {
                                 Label("Reopen", systemImage: "arrow.uturn.backward")
                             }
-                            .tint(Color(hex: 0x3A404B))
+                            .tint(Theme.swipeGrey)
                         } else {
                             Button {
                                 run(note) { await model.setNoteStatus(note, "done") }
                             } label: {
                                 Label("Done", systemImage: "checkmark")
                             }
-                            .tint(Color(hex: 0x2E6B4A))
+                            .tint(Theme.swipeGreen)
                         }
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -124,7 +124,7 @@ struct NotesView: View {
                             } label: {
                                 Label("Done", systemImage: "checkmark")
                             }
-                            .tint(Color(hex: 0x2E6B4A))
+                            .tint(Theme.swipeGreen)
                         }
                     }
             }
@@ -213,7 +213,7 @@ struct NotesView: View {
             Text(note.text)
                 .font(Theme.ui(15.5))
                 .lineSpacing(3)
-                .foregroundStyle(note.isOpen || note.isRecap ? Color(hex: 0xE3E7ED) : Theme.textDim)
+                .foregroundStyle(note.isOpen || note.isRecap ? Theme.textBright : Theme.textDim)
                 .strikethrough(note.isDone, color: Theme.textMeta)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -280,12 +280,12 @@ struct NotesView: View {
             } label: {
                 Text("Open chat")
                     .font(Theme.ui(13.5, weight: .medium))
-                    .foregroundStyle(Color(hex: 0xE3E7ED))
+                    .foregroundStyle(Theme.textBright)
                     .padding(.horizontal, 12)
-                    .frame(height: 36)
+                    .frame(height: Theme.px(36))
                     .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.border, lineWidth: 1))
-                    .frame(minHeight: 44)
+                    .frame(minHeight: Theme.px(44))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -305,9 +305,9 @@ struct NotesView: View {
                 .font(Theme.ui(13.5, weight: .medium))
                 .foregroundStyle(Theme.workingText)
                 .padding(.horizontal, 12)
-                .frame(height: 36)
+                .frame(height: Theme.px(36))
                 .background(Theme.working.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .frame(minHeight: 44)
+                .frame(minHeight: Theme.px(44))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -321,16 +321,16 @@ struct NotesView: View {
                         ProgressView().tint(Theme.onPrimary).scaleEffect(0.7)
                     } else {
                         Image(systemName: "square.and.pencil")
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: Theme.px(12), weight: .bold))
                     }
                     Text("Start chat")
                 }
                 .font(Theme.ui(13.5, weight: .semibold))
                 .foregroundStyle(Theme.onPrimary)
                 .padding(.horizontal, 12)
-                .frame(height: 36)
+                .frame(height: Theme.px(36))
                 .background(Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .frame(minHeight: 44)
+                .frame(minHeight: Theme.px(44))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -366,14 +366,14 @@ struct NotesView: View {
                         Text(jotProject?.name ?? "Project")
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: Theme.px(10), weight: .bold))
                     }
                     .font(Theme.ui(13.5, weight: .semibold))
                     .foregroundStyle(Theme.textChip)
                     .padding(.horizontal, 10)
-                    .frame(height: 30)
+                    .frame(height: Theme.px(30))
                     .background(Theme.raised, in: Capsule())
-                    .frame(minHeight: 44)
+                    .frame(minHeight: Theme.px(44))
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel("File under \(jotProject?.name ?? "a project")")
@@ -396,13 +396,13 @@ struct NotesView: View {
                                 ProgressView().tint(Theme.onPrimary)
                             } else {
                                 Image(systemName: "arrow.up")
-                                    .font(.system(size: 15, weight: .bold))
+                                    .font(.system(size: Theme.px(15), weight: .bold))
                             }
                         }
                         .foregroundStyle(Theme.onPrimary)
-                        .frame(width: 34, height: 34)
+                        .frame(width: Theme.px(34), height: Theme.px(34))
                         .background(Circle().fill(Theme.primary))
-                        .frame(width: 44, height: 44)
+                        .frame(width: Theme.px(44), height: Theme.px(44))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -413,7 +413,7 @@ struct NotesView: View {
             }
             .padding(.leading, 6)
             .padding(.trailing, 4)
-            .frame(minHeight: 44)
+            .frame(minHeight: Theme.px(44))
             .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Theme.border, lineWidth: 1))
         }

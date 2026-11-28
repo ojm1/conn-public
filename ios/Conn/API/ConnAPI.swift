@@ -213,6 +213,11 @@ private struct ImageBody: Encodable {
     let type: String
 }
 
+private struct FileBody: Encodable {
+    let data: String
+    let name: String
+}
+
 private struct ImagePath: Decodable {
     let path: String
 }
@@ -327,6 +332,26 @@ final class ConnAPI: @unchecked Sendable {
                             body: try encoder.encode(TextBody(text: text)))
     }
 
+    /// GET /terminal/{host}?session=..., upgraded to a WebSocket: a terminal
+    /// on that server, through the agent (terminal.py). Pinned like every
+    /// other request -- the stream session answers per task.
+    func terminalTask(host: String, session: String = "shell",
+                      cols: Int, rows: Int) throws -> URLSessionWebSocketTask {
+        var request = try makeRequest("GET", ["terminal", host], query: [
+            URLQueryItem(name: "session", value: session),
+            URLQueryItem(name: "cols", value: String(cols)),
+            URLQueryItem(name: "rows", value: String(rows)),
+        ], body: nil)
+        if let url = request.url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            parts.scheme = "wss"
+            request.url = parts.url
+        }
+        request.timeoutInterval = 7 * 24 * 3600
+        let task = streamSession.webSocketTask(with: request)
+        task.maximumMessageSize = 4 * 1024 * 1024
+        return task
+    }
+
     /// POST /chats/{host}/{session}/images -> {"path"}: a JPEG saved on the
     /// chat's server, for the reply to name (Claude Code reads an image from
     /// its path).
@@ -334,6 +359,15 @@ final class ConnAPI: @unchecked Sendable {
         let got: ImagePath = try await call(
             "POST", ["chats", ref.host, ref.session, "images"],
             body: try encoder.encode(ImageBody(data: jpeg.base64EncodedString(), type: "jpg")))
+        return got.path
+    }
+
+    /// POST /chats/{host}/{session}/files {"data", "name"} -> {"path"}: any
+    /// file, saved on the chat's server under its own name.
+    func uploadFile(_ ref: ChatRef, data: Data, name: String) async throws -> String {
+        let got: ImagePath = try await call(
+            "POST", ["chats", ref.host, ref.session, "files"],
+            body: try encoder.encode(FileBody(data: data.base64EncodedString(), name: name)))
         return got.path
     }
 

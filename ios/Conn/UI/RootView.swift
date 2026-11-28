@@ -11,11 +11,16 @@ struct RootView: View {
             if model.pairing == nil {
                 PairingView()
             } else {
+                #if targetEnvironment(macCatalyst)
+                MacShell()
+                #else
                 MainTabs()
+                #endif
             }
         }
         .background(Theme.bg.ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        // The chips draw their own chevron; on the Mac a Menu adds another.
+        .menuIndicator(.hidden)
         .onAppear { model.becameActive() }
         .onChange(of: scenePhase) { _, phase in
             // iOS takes the sockets in the background; on the way back,

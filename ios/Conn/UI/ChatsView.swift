@@ -1,51 +1,99 @@
 import SwiftUI
 
-/// The Chats tab: a stack on iPhone, a split view on iPad (list left, chat
-/// right, like the desktop).
+/// The Chats tab: a stack on iPhone and on an iPad held upright, a split
+/// view when there is room for both (list left, chat right, like the
+/// desktop). Upright, iPadOS hid the list behind a button and showed an
+/// empty "Pick a chat", which was all you saw on opening the app.
+#if targetEnvironment(macCatalyst)
+private let splitWidth: CGFloat = 680
+#else
+private let splitWidth: CGFloat = 1000
+#endif
 @MainActor
 struct ChatsTab: View {
+    var scope: ChatScope = .all
     @EnvironmentObject private var model: AppModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var path: [ChatRef] = []
     @State private var selection: ChatRef?
+    @State private var wide = false
 
     var body: some View {
+        GeometryReader { geo in
+            layout
+                .onAppear { setWide(geo.size.width) }
+                .onChange(of: geo.size.width) { _, width in setWide(width) }
+        }
+        .onAppear { takeOpenRequest() }
+        .onChange(of: model.openRequest) { _, _ in takeOpenRequest() }
+    }
+
+    private func setWide(_ width: CGFloat) {
+        let now = sizeClass == .regular && width >= splitWidth
+        guard now != wide else { return }
+        // The open chat goes with you from one layout to the other.
+        if now {
+            selection = path.last ?? selection
+        } else if let open = selection {
+            path = [open]
+        }
+        wide = now
+    }
+
+    @ViewBuilder
+    private var layout: some View {
         Group {
-            if sizeClass == .regular {
-                NavigationSplitView {
-                    ChatListView(selectedID: selection?.id) { ref in selection = ref }
+            if wide {
+                #if targetEnvironment(macCatalyst)
+                // Already inside the sidebar's split view, which cannot
+                // hold another: the list and the chat side by side.
+                HStack(spacing: 0) {
+                    NavigationStack {
+                        ChatListView(scope: scope, selectedID: selection?.id) { ref in selection = ref }
+                    }
+                    .frame(width: Theme.px(330))
+                    Rectangle().fill(Theme.divider).frame(width: 1)
+                    chatPane
+                }
+                #else
+                // Both columns, always: the list is the point of the room.
+                NavigationSplitView(columnVisibility: .constant(.all)) {
+                    ChatListView(scope: scope, selectedID: selection?.id) { ref in selection = ref }
                         .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 460)
                 } detail: {
-                    NavigationStack {
-                        if let ref = selection {
-                            ChatView(ref: ref).id(ref.id)
-                        } else {
-                            Text("Pick a chat")
-                                .font(Theme.ui(15))
-                                .foregroundStyle(Theme.textMeta)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .background(Theme.bg)
-                        }
-                    }
+                    chatPane
                 }
                 .navigationSplitViewStyle(.balanced)
+                #endif
             } else {
                 NavigationStack(path: $path) {
-                    ChatListView(selectedID: nil) { ref in path.append(ref) }
+                    ChatListView(scope: scope, selectedID: nil) { ref in path.append(ref) }
                         .navigationDestination(for: ChatRef.self) { ref in
                             ChatView(ref: ref)
                         }
                 }
             }
         }
-        .onAppear { takeOpenRequest() }
-        .onChange(of: model.openRequest) { _, _ in takeOpenRequest() }
+    }
+
+    private var chatPane: some View {
+        NavigationStack {
+            if let ref = selection {
+                ChatView(ref: ref).id(ref.id)
+            } else {
+                Text("Pick a chat")
+                    .font(Theme.ui(15))
+                    .foregroundStyle(Theme.textMeta)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.bg)
+            }
+        }
     }
 
     private func takeOpenRequest() {
         guard let ref = model.openRequest else { return }
         model.openRequest = nil
-        if sizeClass == .regular {
+        if wide {
             selection = ref
         } else {
             path = [ref]
@@ -63,31 +111,54 @@ private struct ChatSection: Identifiable {
 @MainActor
 struct ChatListView: View {
     @EnvironmentObject private var model: AppModel
+    var scope: ChatScope = .all
     let selectedID: String?
     let open: (ChatRef) -> Void
 
     @State private var query = ""
     @State private var needsOnly = false
+    @State private var starredOnly = false
     @State private var projectFilter: String?
     @State private var serverFilter: String?
     @State private var busy: Set<String> = []
     @State private var rowError: [String: String] = [:]
     @FocusState private var searchFocused: Bool
 
+    init(scope: ChatScope = .all, selectedID: String?, open: @escaping (ChatRef) -> Void) {
+        self.scope = scope
+        self.selectedID = selectedID
+        self.open = open
+        switch scope {
+        case .needsYou: _needsOnly = State(initialValue: true)
+        case .starred: _starredOnly = State(initialValue: true)
+        case .project(let id): _projectFilter = State(initialValue: id)
+        case .all: break
+        }
+    }
+
+    private var title: String {
+        switch scope {
+        case .all: return "Chats"
+        case .needsYou: return "Needs you"
+        case .starred: return "Starred"
+        case .project(let id): return model.project(id)?.name ?? id
+        }
+    }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             list(now: context.date)
         }
-        .tabTitle("Chats") {
+        .tabTitle(title) {
                 Button {
                     model.compose = ComposeRequest(kind: .chat, project: projectFilter)
                 } label: {
                     Image(systemName: "square.and.pencil")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: Theme.px(16), weight: .bold))
                         .foregroundStyle(Theme.onPrimary)
-                        .frame(width: 36, height: 36)
+                        .frame(width: Theme.px(36), height: Theme.px(36))
                         .background(Circle().fill(Theme.primary))
-                        .frame(width: 44, height: 44)
+                        .frame(width: Theme.px(44), height: Theme.px(44))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -193,7 +264,7 @@ struct ChatListView: View {
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: Theme.px(15), weight: .medium))
                 .foregroundStyle(Theme.textMeta)
             TextField("", text: $query, prompt: Text("Search chats").foregroundColor(Theme.textMeta))
                 .font(Theme.ui(16))
@@ -209,14 +280,14 @@ struct ChatListView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(Theme.textMeta)
-                        .frame(width: 32, height: 40)
+                        .frame(width: Theme.px(32), height: Theme.px(40))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 44)
+        .frame(height: Theme.px(44))
         .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
@@ -253,6 +324,7 @@ struct ChatListView: View {
                 }
             }
         }
+        .menuIndicator(.hidden)
         .scrollClipDisabled()
     }
 
@@ -260,7 +332,7 @@ struct ChatListView: View {
         HStack(spacing: 6) {
             if section.starred {
                 Image(systemName: "star.fill")
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.px(11)))
                     .foregroundStyle(Theme.textChip)
             }
             Text(section.label.uppercased())
@@ -312,7 +384,7 @@ struct ChatListView: View {
                     }
                 }
                 .padding(.vertical, 9)
-                .frame(minHeight: 62)
+                .frame(minHeight: Theme.px(62))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -374,7 +446,7 @@ struct ChatListView: View {
         } label: {
             Label(chat.starred ? "Unstar" : "Star", systemImage: chat.starred ? "star.slash" : "star.fill")
         }
-        .tint(Color(hex: 0x3A404B))
+        .tint(Theme.swipeGrey)
     }
 
     private func answer(_ chat: Chat, _ option: PermissionOption) {
@@ -392,6 +464,7 @@ struct ChatListView: View {
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
         let visible = model.chats.filter { chat in
             if needsOnly && chat.state != .needsYou { return false }
+            if starredOnly && !chat.starred { return false }
             if let project = projectFilter, chat.project != project { return false }
             if let server = serverFilter, chat.host != server { return false }
             if needle.isEmpty { return true }
@@ -427,7 +500,7 @@ struct ChatListView: View {
     }
 
     private var emptyText: String {
-        if !query.isEmpty || needsOnly || projectFilter != nil || serverFilter != nil {
+        if !query.isEmpty || needsOnly || starredOnly || projectFilter != nil || serverFilter != nil {
             return "No chats match"
         }
         return "No chats yet"

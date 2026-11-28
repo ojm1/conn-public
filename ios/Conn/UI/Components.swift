@@ -7,7 +7,7 @@ import UIKit
 struct ProjectTile: View {
     let project: Project?
     var fallbackLetter: String = "?"
-    var size: CGFloat = 44
+    var size: CGFloat = Theme.px(44)
     var dimmed: Bool = false
 
     var body: some View {
@@ -32,7 +32,7 @@ struct BadgedTile: View {
     let state: ChatState
 
     var body: some View {
-        ProjectTile(project: project, fallbackLetter: fallbackLetter, size: 44, dimmed: state == .idle)
+        ProjectTile(project: project, fallbackLetter: fallbackLetter, size: Theme.px(44), dimmed: state == .idle)
             .overlay(alignment: .bottomTrailing) {
                 switch state {
                 case .needsYou:
@@ -51,7 +51,7 @@ struct BadgedTile: View {
                     EmptyView()
                 }
             }
-            .frame(width: 44, height: 44)
+            .frame(width: Theme.px(44), height: Theme.px(44))
     }
 }
 
@@ -153,15 +153,15 @@ struct ChipLabel<Leading: View>: View {
             }
             if chevron {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: Theme.px(11), weight: .semibold))
             }
         }
         .foregroundStyle(tint ?? (isOn ? Theme.textStrong : Theme.textChip))
         .padding(.horizontal, 14)
-        .frame(height: 36)
+        .frame(height: Theme.px(36))
         .background(background, in: Capsule())
         .overlay(Capsule().stroke(border, lineWidth: 1))
-        .frame(minHeight: 44)
+        .frame(minHeight: Theme.px(44))
         .contentShape(Rectangle())
     }
 
@@ -220,7 +220,7 @@ struct AllowButtonStyle: ButtonStyle {
             .font(Theme.ui(15, weight: .semibold))
             .foregroundStyle(Theme.onNeedsYou)
             .frame(maxWidth: .infinity)
-            .frame(minHeight: 44)
+            .frame(minHeight: Theme.px(44))
             .background(Theme.needsYou, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .opacity(configuration.isPressed ? 0.8 : 1)
     }
@@ -230,9 +230,9 @@ struct SecondaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(Theme.ui(15, weight: .medium))
-            .foregroundStyle(Color(hex: 0xE3E7ED))
+            .foregroundStyle(Theme.textBright)
             .frame(maxWidth: .infinity)
-            .frame(minHeight: 44)
+            .frame(minHeight: Theme.px(44))
             .background(Theme.secondaryButton, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.selectedRing, lineWidth: 1))
             .opacity(configuration.isPressed ? 0.8 : 1)
@@ -250,9 +250,9 @@ struct RoundPrimaryButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 17, weight: .bold))
+                .font(.system(size: Theme.px(17), weight: .bold))
                 .foregroundStyle(Theme.onPrimary)
-                .frame(width: 44, height: 44)
+                .frame(width: Theme.px(44), height: Theme.px(44))
                 .background(Circle().fill(enabled ? Theme.primary : Theme.primary.opacity(0.35)))
         }
         .buttonStyle(.plain)
@@ -297,7 +297,7 @@ struct LinkLine: View {
             Button(button, action: action)
                 .font(Theme.ui(14, weight: .semibold))
                 .foregroundStyle(Theme.textStrong)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: Theme.px(44), minHeight: Theme.px(44))
                 .buttonStyle(.plain)
         }
     }
