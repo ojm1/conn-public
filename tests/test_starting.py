@@ -99,8 +99,10 @@ def test_end_to_end(tmp: Path) -> None:
     bindir.mkdir()
     log = tmp / "claude-args"
     fake = bindir / "claude"
-    fake.write_text("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n--ARG--\\n' \"$a\"; done"
-                    f" > {log}\npwd >> {log}\nsleep 30\n")
+    # Ends as argv[0] "claude", as the real binary does: tmux names a pane
+    # after its foreground process, and a shebang script reads as its shell.
+    fake.write_text("#!/bin/bash\nfor a in \"$@\"; do printf '%s\\n--ARG--\\n' \"$a\"; done"
+                    f" > {log}\npwd >> {log}\nexec -a claude sleep 30\n")
     fake.chmod(0o755)
     # A login shell that knows where claude is, the way ~/.profile does.
     shell = bindir / "loginsh"
@@ -124,6 +126,17 @@ def test_end_to_end(tmp: Path) -> None:
         out = done.stdout.decode()
         check("start: says it started", "CONN_STARTED csv-export" in out,
               out + done.stderr.decode())
+        seen = ""
+        for _ in range(30):
+            seen = subprocess.run(
+                ["tmux", "list-panes", "-t", "=csv-export:", "-F",
+                 "#{pane_current_command}"], env=env,
+                capture_output=True).stdout.decode().strip()
+            if seen == "claude":
+                break
+            time.sleep(0.1)
+        check("start: the pane is claude, not the shell around it -- so the "
+              "chat lists as a chat", seen == "claude", seen)
 
         # Second start with the same words gets -2.
         done2 = _run(S.start_script(task, "~/proj", project="atlas",

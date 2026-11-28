@@ -48,7 +48,7 @@ from datetime import datetime
 import agent_state
 import hosts
 
-TAIL_BYTES = 4 * 1024 * 1024
+TAIL_BYTES = 24 * 1024 * 1024   # read; the filter drops tool output (images!) before anything is sent
 OUT_BYTES = 1024 * 1024
 OUT_LINES = 400
 # A whole reply, not a preview: the longest single text block seen in real
@@ -103,7 +103,7 @@ echo "${m}MOVED $moved"
 echo "${m}SIZE $size"
 echo "${m}TAIL"
 if [ "$size" -gt %(tail)d ]; then tail -c %(tail)d "$f" | sed 1d; else cat "$f"; fi \
-  | awk '/"type": *"assistant"/ || (/"type": *"user"/ && !/"tool_use_id"/)' \
+  | awk '/"type": *"assistant"/ || (/"type": *"user"/ && !/"tool_use_id"/) || /"queued_command"/' \
   | tail -n %(lines)d | tail -c %(out)d
 """
 
@@ -118,6 +118,11 @@ class Reply:
     # The conversation's end: {"role": "you" | "claude", "text", "at"}, oldest
     # first, "at" in unix seconds (0 when the line had no timestamp).
     history: list = field(default_factory=list)
+    # The same, with Claude's steps between: what it said on the way to a
+    # tool and a line per tool call ({"role": "claude", "step": True,
+    # "text", "tools": [str], "at"}). The desktop's Conversation view shows
+    # these so a turn can be watched as it goes; the phone keeps `history`.
+    timeline: list = field(default_factory=list)
 
 
 def script(session: str, token: str) -> str:
@@ -217,10 +222,35 @@ def _when(entry: dict) -> float:
         return 0.0
 
 
+def _queued(entry: dict) -> str:
+    """A message you sent while Claude was mid-turn. Claude Code holds it
+    in a queue and, when it takes it in, writes it as an attachment of
+    type queued_command rather than as a user record -- read as yours
+    all the same."""
+    if entry.get("type") != "attachment" or entry.get("isSidechain"):
+        return ""
+    att = entry.get("attachment")
+    if not isinstance(att, dict) or att.get("type") != "queued_command":
+        return ""
+    if att.get("commandMode") not in (None, "prompt"):
+        return ""
+    origin = att.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+        return ""
+    prompt = att.get("prompt")
+    if isinstance(prompt, list):
+        prompt = "\n\n".join(b.get("text", "") for b in prompt
+                              if isinstance(b, dict))
+    return prompt.strip() if isinstance(prompt, str) else ""
+
+
 def _typed(entry: dict) -> str:
     """What you typed, if this user record is a message from you: not a
     tool's result, a system notice or a subagent's prompt. Newer versions
     say so (origin.kind "human"); older ones are judged by their content."""
+    queued = _queued(entry)
+    if queued:
+        return queued
     if entry.get("type") != "user" or entry.get("isSidechain") \
             or entry.get("isMeta"):
         return ""
@@ -246,11 +276,57 @@ def _typed(entry: dict) -> str:
     return text
 
 
-def conversation(entries: list[dict]) -> list[dict]:
+TIMELINE_ITEMS = 120
+
+
+def tool_line(block: dict) -> str:
+    """One tool call in a few words, the way the terminal summarises it:
+    "$ git status", "Read gui.py", "Edit conversation.py"."""
+    name = str(block.get("name") or "tool")
+    args = block.get("input") if isinstance(block.get("input"), dict) else {}
+
+    def short(text, n=90):
+        text = " ".join(str(text).split())
+        return text if len(text) <= n else text[:n - 1] + "\u2026"
+
+    def base(path):
+        return str(path).rstrip("/").rsplit("/", 1)[-1] if path else ""
+    if name == "Bash":
+        return "$ " + short(args.get("description") or
+                            str(args.get("command", "")).splitlines()[0]
+                            if args.get("command") or args.get("description")
+                            else "")
+    if name in ("Read", "Edit", "Write", "NotebookEdit", "MultiEdit"):
+        verb = {"MultiEdit": "Edit", "NotebookEdit": "Edit"}.get(name, name)
+        return f"{verb} {base(args.get('file_path') or args.get('notebook_path'))}"
+    if name in ("Grep", "Glob"):
+        return f"Search {short(args.get('pattern', ''), 60)}"
+    if name in ("WebSearch",):
+        return f"Search the web: {short(args.get('query', ''), 70)}"
+    if name in ("WebFetch",):
+        return f"Fetch {short(args.get('url', ''), 70)}"
+    if name in ("Agent", "Task"):
+        return f"Agent: {short(args.get('description') or args.get('prompt', ''), 70)}"
+    if name.startswith("mcp__"):
+        parts = name.split("__")
+        return f"{parts[1] if len(parts) > 2 else ''} {parts[-1]}".strip()
+    return short(name, 40)
+
+
+def timeline(entries: list[dict]) -> list[dict]:
+    """conversation() with Claude's steps kept: each run of narration and
+    tool calls between two finished answers becomes "step" items, so a
+    turn in progress shows what it is doing. Consecutive tool-only steps
+    are merged into one line of tools."""
+    return conversation(entries, steps=True)
+
+
+def conversation(entries: list[dict], steps: bool = False) -> list[dict]:
     """Your messages and Claude's answers among transcript records, oldest
     first: each answer the way pick() finds the reply (a message's text
     blocks joined, the narration before tool calls left out), each of yours
-    as typed. Capped to the last HISTORY_ITEMS, and HISTORY_CAP characters."""
+    as typed. Capped to the last HISTORY_ITEMS, and HISTORY_CAP characters.
+    steps=True keeps the narration and the tool calls too (timeline())."""
     items: list[dict] = []
     groups: dict[str, dict] = {}
     for entry in entries:
@@ -269,7 +345,8 @@ def conversation(entries: list[dict]) -> list[dict]:
         group = groups.get(key)
         if group is None:
             group = groups[key] = {"role": "claude", "texts": [], "tool": False,
-                                   "stop": None, "at": 0.0, "seen": set()}
+                                   "stop": None, "at": 0.0, "seen": set(),
+                                   "tools": []}
             items.append(group)
         uuid = str(entry.get("uuid") or "")
         if uuid and uuid in group["seen"]:
@@ -285,6 +362,7 @@ def conversation(entries: list[dict]) -> list[dict]:
                 continue
             if block.get("type") == "tool_use":
                 group["tool"] = True
+                group["tools"].append(tool_line(block))
             elif block.get("type") == "text" and isinstance(block.get("text"), str):
                 group["texts"].append(block["text"])
 
@@ -294,13 +372,27 @@ def conversation(entries: list[dict]) -> list[dict]:
             out.append(item)
             continue
         if item["tool"] or item["stop"] == "tool_use":
-            continue                # narration on the way to a tool call
+            # Narration on the way to a tool call: left out of the replies,
+            # kept as a step in the timeline.
+            if steps:
+                text = "\n\n".join(t.strip("\n") for t in item["texts"]
+                                    if t.strip()).strip()
+                last = out[-1] if out else None
+                if not text and last is not None and last.get("step"):
+                    last["tools"] += item["tools"]
+                    last["at"] = item["at"] or last["at"]
+                else:
+                    out.append({"role": "claude", "step": True,
+                                "text": text[:REPLY_CAP],
+                                "tools": list(item["tools"]),
+                                "at": item["at"]})
+            continue
         text = "\n\n".join(t.strip("\n") for t in item["texts"]
                            if t.strip()).strip()
         if text:
             out.append({"role": "claude", "text": text[:REPLY_CAP],
                         "at": item["at"]})
-    out = out[-HISTORY_ITEMS:]
+    out = out[-(TIMELINE_ITEMS if steps else HISTORY_ITEMS):]
     total = 0
     for index in range(len(out) - 1, -1, -1):
         total += len(out[index]["text"])
@@ -326,9 +418,18 @@ def parse(out: str, token: str) -> Reply | None:
         return None
     entries = records(tail.splitlines())
     reply = pick(entries)
+    history = conversation(entries)
+    steps = timeline(entries)
     if reply is None:
-        return None
-    reply.history = conversation(entries)
+        # No finished reply in the part read -- a long turn still going
+        # fills it with steps. The conversation so far is still worth
+        # having; the reply's text is simply empty (callers already treat
+        # "" as "use the screen").
+        if not steps:
+            return None
+        reply = Reply(text="", busy=True)
+    reply.history = history
+    reply.timeline = steps
     reply.session_id = session_id
     reply.moved = bool(meta.get("MOVED"))
     reply.busy = reply.busy or meta.get("STATUS") == "busy"

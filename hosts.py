@@ -1007,13 +1007,26 @@ echo "###__BOUND__:TMUX";   tmux list-sessions -F "#{session_name}|#{session_win
 echo "###__BOUND__:CLIENTS"; tmux list-clients -F "#{client_activity}|#{client_session}" 2>/dev/null
 echo "###__BOUND__:TYPED";  tmux show-options -gv @conn_typed 2>/dev/null
 echo "###__BOUND__:NOW";    date +%s
+# A pane's program, as tmux names it -- except a shell whose child is Claude,
+# which is Claude: a chat started as `bash -lc 'claude ...; exec bash -l'`
+# without job control leaves bash in the foreground, and was listed as a
+# plain shell. (On a Mac claude's comm is its version number.)
+pane_cmd() {
+  case $1 in
+    bash|zsh|sh|dash|fish|ksh|tcsh|-bash|-zsh|-sh)
+      k=$(ps -A -o ppid= -o comm= 2>/dev/null | awk -v p="$2" '$1 == p { c = $2; sub(".*/", "", c); if (c == "claude" || c ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) { print "claude"; exit } }')
+      [ -n "$k" ] && { printf '%s' "$k"; return; } ;;
+  esac
+  printf '%s' "$1"
+}
 echo "###__BOUND__:CAPTURE"
 tmux list-sessions -F "__META__" 2>/dev/null
 tmux list-sessions -F "#{session_name}" 2>/dev/null | while read -r s; do
   printf '%s\n' "@@@__BOUND__:SESSION:$s"
   tmux capture-pane -p -e -t "$s" 2>/dev/null | tail -__CAPLINES__
   printf '%s\n' "@@@__BOUND__:PANES:$s"
-  tmux list-panes -t "$s" -F "#{pane_current_command}|#{pane_current_path}" 2>/dev/null
+  tmux list-panes -t "$s" -F "#{pane_current_command}|#{pane_pid}|#{pane_current_path}" 2>/dev/null \
+    | while IFS='|' read -r c p path; do printf '%s|%s\n' "$(pane_cmd "$c" "$p")" "$path"; done
 done
 echo "###__BOUND__:END"
 """
@@ -1345,6 +1358,7 @@ def probe(host: str) -> dict:
             "activity": _int_or(bits[3], 0) if len(bits) > 3 else 0,
             "panes": panes.get(name, []),
             "screen": screen,
+            "raw": raw,
             "agent": agent_state.classify(screen, commands, raw),
             **extra,
         })
@@ -1624,6 +1638,18 @@ def wait_launch_error(since: float, timeout: float = 6.0) -> str:
 # deliberately not in it -- it moves on every spinner redraw and would turn
 # an idle-looking stream into a frame a second.
 WATCH_SCRIPT = r"""
+# A pane's program, as tmux names it -- except a shell whose child is Claude,
+# which is Claude: a chat started as `bash -lc 'claude ...; exec bash -l'`
+# without job control leaves bash in the foreground, and was listed as a
+# plain shell. (On a Mac claude's comm is its version number.)
+pane_cmd() {
+  case $1 in
+    bash|zsh|sh|dash|fish|ksh|tcsh|-bash|-zsh|-sh)
+      k=$(ps -A -o ppid= -o comm= 2>/dev/null | awk -v p="$2" '$1 == p { c = $2; sub(".*/", "", c); if (c == "claude" || c ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) { print "claude"; exit } }')
+      [ -n "$k" ] && { printf '%s' "$k"; return; } ;;
+  esac
+  printf '%s' "$1"
+}
 last=""
 while :; do
   out=$(tmux list-sessions -F "__META__" 2>/dev/null
@@ -1631,7 +1657,8 @@ while :; do
           printf '%s\n' "@@@__BOUND__:SESSION:$s"
           tmux capture-pane -p -e -t "$s" 2>/dev/null | tail -__CAPLINES__
           printf '%s\n' "@@@__BOUND__:PANES:$s"
-          tmux list-panes -t "$s" -F "#{pane_current_command}" 2>/dev/null
+          tmux list-panes -t "$s" -F "#{pane_current_command}|#{pane_pid}" 2>/dev/null \
+            | while IFS='|' read -r c p; do printf '%s\n' "$(pane_cmd "$c" "$p")"; done
         done)
   now=$(printf '%s' "$out" | cksum)
   if [ "$now" != "$last" ]; then

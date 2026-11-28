@@ -51,7 +51,9 @@ FILES = ("conn_agent.py", "agent_api.py", "hosts.py", "chats.py",
          # connlog and chats import it, for which copy of conn this is.
          "paths.py",
          # agent_api reads Claude's replies from their transcripts with it.
-         "transcript.py")
+         "transcript.py",
+         # the phone's terminal on a server.
+         "terminal.py")
 LABEL = "co.ojm.conn-agent"
 REPO = Path(__file__).resolve().parent
 

@@ -37,7 +37,9 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Vte  # noqa: E402
 import agent_state  # noqa: E402
 import chats  # noqa: E402
 import connlog  # noqa: E402
+import conversation  # noqa: E402
 import hosts  # noqa: E402
+import navrail  # noqa: E402
 import newchat  # noqa: E402
 import notes as notes_store  # noqa: E402
 import notes_client  # noqa: E402
@@ -176,7 +178,10 @@ EXPANDED_STATE = paths.STATE / "expanded"
 # probed on a long timer and never streamed, which is what stops a list of
 # forty servers being eighty ssh connections. Their chats are still listed and
 # still report waiting on you -- not watched live means slower, not unwatched.
-SLOW_REFRESH = 300.0
+# A minute, not five: a chat started on an unstarred server from a terminal
+# took up to five minutes to appear, which read as "it isn't there". The
+# probe rides the server's shared ssh connection, so it costs one command.
+SLOW_REFRESH = 60.0
 # The last-known chats are written when the set of chats on a server changes;
 # a newer "last seen" alone is written at most this often.
 KNOWN_FLUSH = 300.0
@@ -218,6 +223,19 @@ MARKS = {
 # escaped last -- after the clamp, which could otherwise cut an entity in
 # half and leave the text ending in a bare "&am".
 NOTIFY_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+# How often plan usage is read again from the machines (see read_usage).
+USAGE_SECONDS = 300
+
+# Conversation or Terminal, whichever an open chat was last switched to.
+CHAT_MODE_STATE = paths.STATE / "chat-mode"
+
+
+def send_answer(host: str, session: str, key: str) -> None:
+    """The one place an option key leaves for a session. Module level so a
+    test can replace it: tests never send keys to a real session."""
+    starting.answer(host, session, key)
 
 
 def notify_text(text: str, limit: int = 120) -> str:
@@ -798,6 +816,13 @@ class Session(Gtk.Box):
         scroller.set_hexpand(True)
         scroller.set_vexpand(True)
         self.append(scroller)
+        # The window may put a header over it and a conversation beside it
+        # (Conn.decorate_session); without one this is the terminal alone.
+        self.term_scroller = scroller
+        self.mode = "term"
+        self.header = None
+        self.conv = None
+        self.views = None
         self._spawn()
 
     def _spawn(self) -> None:
@@ -1367,6 +1392,16 @@ class Conn(Gtk.ApplicationWindow):
         # a forced sweep (after a revive) asked. See _log_probe.
         self.probe_report: set[str] = set()
         GLib.timeout_add_seconds(WAKE_CHECK_SECONDS, self.wake_tick)
+        # Plan usage per Claude account (usage.py): read a little after
+        # start, then every few minutes, from whichever machines have the
+        # status-line collector set up.
+        self.usage: dict = {}
+        self.usage_reading = False
+        self.usage_hosts: dict[str, str] = {}      # host -> account
+        GLib.timeout_add_seconds(25, lambda: (self.read_usage(),
+                                              GLib.SOURCE_REMOVE)[1])
+        GLib.timeout_add_seconds(USAGE_SECONDS, lambda: (
+            self.read_usage(), GLib.SOURCE_CONTINUE)[1])
 
         self.connect("close-request", self.shut_down)
 
@@ -1417,8 +1452,27 @@ class Conn(Gtk.ApplicationWindow):
         inner.add_css_class("side")      # its border inside the fixed width
         # Name, then the tabs, then the tab's own New / search / chips: the
         # tabs first so they never move when the rows under them change.
-        inner.append(self._wordmark())
-        inner.append(self._mode_tabs())
+        # The name and the fleet's condition head the navigation column now
+        # (navrail.NavRail); this column opens with what it is showing --
+        # "Inbox", "acme-dev", "Acme" -- which the column picked.
+        wordmark = self._wordmark()
+        self.list_title = Gtk.Label(label="Inbox", xalign=0)
+        self.list_title.add_css_class("list-title")
+        self.list_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.list_sub = Gtk.Label(label="", xalign=0)
+        self.list_sub.add_css_class("list-sub")
+        self.list_sub.set_ellipsize(Pango.EllipsizeMode.END)
+        heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1,
+                          margin_top=14, margin_start=14, margin_end=12)
+        heading.append(self.list_title)
+        heading.append(self.list_sub)
+        inner.append(heading)
+        # The Chats | Servers | Notes tabs: the column on the left does their
+        # job now. Kept (hidden) because ctrl-1/2/3 and the sidebar modes
+        # still go through them.
+        self.mode_tabs_box = self._mode_tabs()
+        self.mode_tabs_box.set_visible(False)
+        inner.append(self.mode_tabs_box)
         inner.append(self.side_actions)
         # Chats, Servers or Notes (ctrl-1 / ctrl-2 / ctrl-3): the same
         # column, a different list under it. Chats and Servers are both
@@ -1487,11 +1541,26 @@ class Conn(Gtk.ApplicationWindow):
         # and it is the shape the footer's minimum is measured against.
         split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.stack.set_hexpand(True)
+        self.rail = navrail.NavRail(self, top=wordmark)
+        split.append(self.rail)
         split.append(side)
         split.append(self.stack)
+        split.set_vexpand(True)
+        # Whole-window pages -- Servers, Keys -- take the list's column as
+        # well as the terminal's (see nav_go). Anything that puts something
+        # else on the right ends the page: notify::visible-child below.
+        self.page = "chats"
+        self.before_page: Gtk.Widget | None = None
+        self.pages: dict[str, Gtk.Widget] = {}
+        self.stack.connect("notify::visible-child",
+                           lambda *_a: self._page_followed())
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        body.append(split)
+        self.status_bar = self._status_bar()
+        body.append(self.status_bar)
         # The ctrl-k palette is laid over everything, dim layer and all.
         overlay = Gtk.Overlay()
-        overlay.set_child(split)
+        overlay.set_child(body)
         self.cmdk = cmdk.Palette(self)
         overlay.add_overlay(self.cmdk)
         self.set_child(overlay)
@@ -1745,7 +1814,8 @@ class Conn(Gtk.ApplicationWindow):
         items.append(("Projects…", lambda: self.open_projects(host), False))
         items += [("Check again", lambda: self.recheck(host), False),
                   ("New session...", lambda: self.prompt_new_session(host), False),
-                  ("Passwords and keys...", lambda: self.show_secrets(host), False)]
+                  ("Passwords and keys...", lambda: self.show_secrets(host), False),
+                  ("Browse files...", lambda: self.open_files(host), False)]
         if hosts.is_local(host):
             items.append((f"Open {hosts.files_label(host)}",
                           lambda: hosts.open_files(str(hosts.files_root(host))),
@@ -2315,8 +2385,8 @@ class Conn(Gtk.ApplicationWindow):
             show.set_active(name in self.starred)
             show.set_tooltip_text(
                 "Ticked: a live stream to this server, so its chats update "
-                "within a second or two. Unticked: checked every "
-                f"{int(SLOW_REFRESH // 60)} minutes instead -- its chats are "
+                "within a second or two. Unticked: checked once a minute "
+                "instead -- its chats are "
                 "still listed and still notify you, just later. Either way "
                 "it stays in the Servers tab.")
 
@@ -3696,8 +3766,10 @@ class Conn(Gtk.ApplicationWindow):
         # The chips are about chats; in Notes the sidebar is the projects.
         # Servers keeps the search box -- it finds a server or a session by
         # name there -- but not the chips, which filter chats.
-        self.project_chip.set_visible(mode == "chats")
-        self.server_chip.set_visible(mode == "chats")
+        # Project and server are picked in the navigation column now; the
+        # chips stay built (the filters still drive them) but not shown.
+        self.project_chip.set_visible(False)
+        self.server_chip.set_visible(False)
         self.needs_chip.set_visible(mode == "chats")
         self.group_chip.set_visible(mode == "chats")
         self.chips_row.set_visible(mode == "chats")
@@ -4508,6 +4580,20 @@ class Conn(Gtk.ApplicationWindow):
 
         if name == "f12":
             return self.focus_list()
+
+        # ctrl-v with a file or an image on the clipboard, in a remote
+        # chat's terminal: up to the server, and the path typed in.
+        if ctrl and not shift and not alt and name == "v" \
+                and self.paste_attachment(remote_only=True):
+            return True
+
+        # ctrl-` flips the open chat between its conversation and terminal.
+        if ctrl and name == "grave":
+            current = self.stack.get_visible_child()
+            if isinstance(current, Session) and current.conv is not None:
+                self.set_session_mode(current, "term" if current.mode ==
+                                      "conv" else "conv")
+                return True
         if (name == "escape" and not (ctrl or alt or shift)
                 and self.stack.get_visible_child() is self.newchat
                 and not self.within(self.newchat.text)):
@@ -4600,6 +4686,8 @@ class Conn(Gtk.ApplicationWindow):
             if name == "c":
                 return self.on_terminal("copy")
             if name == "v":
+                if self.paste_attachment():
+                    return True
                 return self.on_terminal("paste")
             if name == "a":
                 return self.on_terminal("select_all")
@@ -4673,8 +4761,13 @@ class Conn(Gtk.ApplicationWindow):
             self.set_sidebar_mode("chats")
         self.stack.set_visible_child(session)
         if focus:
-            session.term.grab_focus()
+            if session.mode == "conv" and session.conv is not None:
+                session.conv.focus()
+            else:
+                session.term.grab_focus()
             self.select_key((session.host, session.name))
+        if session.mode == "conv" and session.conv is not None:
+            session.conv.refresh(force=True)
         # Opening a chat is seeing it (decision D): every way in -- a click,
         # Enter, alt-N, ctrl-tab, a notification -- ends here.
         self.mark_seen(chats.chat_id(session.host, session.name))
@@ -4733,6 +4826,23 @@ class Conn(Gtk.ApplicationWindow):
             return True
         getattr(current, action)()
         return True
+
+    def paste_attachment(self, remote_only: bool = False) -> bool:
+        """A file or image on the clipboard, pasted into a chat's terminal:
+        uploaded to its server, the path typed at the prompt. True if it
+        took the paste. On this laptop Claude Code's own ctrl-v reads the
+        clipboard itself, so plain ctrl-v is only taken for remote chats."""
+        import attach
+        current = self.stack.get_visible_child()
+        chrome = getattr(current, "chrome", None)
+        if not isinstance(current, Session) or chrome is None:
+            return False
+        if remote_only and hosts.is_local(current.host):
+            return False
+        clipboard = self.get_clipboard()
+        if not attach.has_attachable(clipboard):
+            return False
+        return attach.from_clipboard(clipboard, chrome.attach)
 
     def copy_screen(self) -> bool:
         """ctrl-shift-s: the same copy the right-click menu offers, with the
@@ -5028,6 +5138,8 @@ class Conn(Gtk.ApplicationWindow):
         self.server_chip = self._chip_menu(self._fill_server_menu)
         chips.append(self.project_chip)
         chips.append(self.server_chip)
+        self.project_chip.set_visible(False)
+        self.server_chip.set_visible(False)
 
         self.needs_chip = Gtk.ToggleButton()
         self.needs_chip.add_css_class("chip")
@@ -5200,7 +5312,7 @@ class Conn(Gtk.ApplicationWindow):
         Starred and by day."""
         if self.filters.by_project:
             return chats.project_sections(shown, self.projects)
-        return chats.sections(shown, now)
+        return chats.inbox_sections(shown, now)
 
     def _footer(self) -> Gtk.Widget:
         """Help sits at the bottom of the list, where it is out of the way
@@ -5878,6 +5990,201 @@ class Conn(Gtk.ApplicationWindow):
                            padding: 4px 14px; color: {row_muted};
                            font-family: {MONO}; font-size: 0.78em; }}
         """
+        css += navrail.css(p, MONO) + f"""
+        .ask {{ background: alpha({p.yellow}, 0.08);
+                border: 1px solid alpha({p.yellow}, 0.32);
+                border-radius: 8px; padding: 7px 9px; }}
+        .ask-head {{ color: {amber_text}; font-size: 0.8em; font-weight: 700; }}
+        .ask-what {{ color: {p.foreground}; font-family: {MONO};
+                     font-size: 0.82em; }}
+        .ask-btn {{ min-height: 22px; padding: 0 10px; border-radius: 6px;
+                    font-size: 0.85em; background: {p.background};
+                    border: 1px solid {border}; box-shadow: none;
+                    color: {p.foreground}; }}
+        .ask-btn.ask-yes {{ background: {p.yellow}; border-color: {p.yellow};
+                            color: {p.background}; font-weight: 700; }}
+        .chat-header {{ padding: 10px 16px; background: {p.panel};
+                        border-bottom: 1px solid {p.surface}; }}
+        .header-title {{ color: {p.foreground}; font-weight: 700;
+                         font-size: 1.08em; }}
+        .header-meta {{ color: {row_muted}; font-family: {MONO};
+                        font-size: 0.8em; }}
+        .state-pill {{ font-family: {MONO}; font-size: 0.68em;
+                       font-weight: 700; padding: 2px 7px;
+                       border-radius: 99px; letter-spacing: 0.05em; }}
+        .state-pill.amber {{ color: {amber_tint_text};
+                             background: alpha({p.yellow}, 0.14);
+                             border: 1px solid alpha({p.yellow}, 0.4); }}
+        .state-pill.blue {{ color: {blue_text};
+                            background: alpha({p.blue}, 0.14); }}
+        .state-pill.muted {{ color: {row_muted}; background: {p.surface}; }}
+        .seg {{ background: {p.surface}; border-radius: 8px; padding: 2px; }}
+        .seg-button {{ background: transparent; border: none; box-shadow: none;
+                       min-height: 24px; padding: 0 10px; border-radius: 6px;
+                       color: {row_muted}; font-size: 0.88em; }}
+        .seg-button:checked {{ background: {card}; color: {p.foreground}; }}
+        .header-icon {{ color: {row_muted}; min-width: 28px; min-height: 28px; }}
+        .header-icon.on {{ color: {p.yellow}; }}
+        .info-key {{ color: {row_muted}; font-size: 0.88em; }}
+        .info-value {{ color: {p.foreground}; font-family: {MONO};
+                       font-size: 0.82em; }}
+        .conversation {{ background: {p.background}; }}
+        .bubble-you {{ background: {card}; border-radius: 12px;
+                       padding: 8px 12px; }}
+        .bubble-you.pending {{ opacity: 0.75; }}
+        .step {{ margin-left: 2px; padding-left: 10px;
+                 border-left: 2px solid {border}; }}
+        .step-text {{ color: {row_muted}; }}
+        .step-tool {{ color: {row_muted}; font-family: {MONO};
+                      font-size: 0.8em; }}
+        .files-pane {{ background: {p.panel}; border: 1px solid {p.surface};
+                       border-radius: 10px; padding: 6px 8px 6px 8px; }}
+        .pane-bar {{ padding-bottom: 2px; }}
+        .pane-machine > button {{ background: transparent; border: none;
+                                  box-shadow: none; font-weight: 700;
+                                  color: {p.foreground}; padding: 2px 6px; }}
+        .pane-tool {{ min-width: 28px; min-height: 28px; padding: 0;
+                      color: {row_muted}; border-radius: 6px; }}
+        .pane-tool:hover {{ color: {p.foreground};
+                            background: {mix(p.panel, p.foreground, 0.08)}; }}
+        menubutton.pane-tool > button {{ background: transparent;
+                                         border: none; box-shadow: none;
+                                         color: {row_muted}; min-width: 28px;
+                                         min-height: 28px; padding: 0; }}
+        .crumbs {{ background: {p.background}; border-radius: 7px;
+                   padding: 0 2px; min-height: 30px; }}
+        .crumb {{ font-family: {MONO}; font-size: 0.85em; color: {row_muted};
+                  padding: 2px 4px; min-height: 26px; border-radius: 5px; }}
+        .crumb:hover {{ color: {p.foreground}; }}
+        .crumb.here {{ color: {p.foreground}; font-weight: 700; }}
+        .crumb-sep {{ color: {row_muted}; font-family: {MONO};
+                      font-size: 0.85em; opacity: 0.6; }}
+        .path-entry {{ min-height: 30px; }}
+        .sort-head {{ padding: 0; min-height: 22px; border-radius: 4px;
+                      color: {row_muted}; font-family: {MONO};
+                      font-size: 0.72em; font-weight: 700; }}
+        .sort-head:hover {{ color: {p.foreground}; }}
+        .copy-arrow {{ min-width: 30px; min-height: 30px; padding: 0;
+                       border-radius: 99px; background: {p.panel};
+                       border: 1px solid {border}; box-shadow: none;
+                       color: {p.foreground}; }}
+        .files-list {{ background: transparent; }}
+        menubutton.page-btn > button {{ background: transparent;
+                                        border: none; box-shadow: none;
+                                        color: {p.foreground}; }}
+        .files-list row {{ padding: 3px 6px; border-radius: 6px; }}
+        .files-list row:selected {{ background: {card}; color: {p.foreground}; }}
+        .files-head {{ padding: 2px 6px 3px 28px;
+                       border-bottom: 1px solid {p.surface}; }}
+        .files-cells {{ font-size: 0.92em; }}
+        .transfer {{ background: {p.panel}; border: 1px solid {p.surface};
+                     border-radius: 8px; padding: 6px 10px; }}
+        .transfer.failed {{ border-color: alpha({p.red}, 0.5); }}
+        .md-table {{ background: {p.panel}; border-radius: 8px;
+                     padding: 8px 12px; }}
+        .md-head {{ color: {p.foreground}; padding-bottom: 4px;
+                    border-bottom: 1px solid {border}; }}
+        .bubble-you.failed {{ border: 1px solid {p.red}; }}
+        .working-line {{ color: {blue_text}; font-size: 0.9em;
+                         margin-top: 4px; }}
+        .bubble-claude .code {{ font-family: {MONO}; font-size: 0.88em;
+                                background: {p.panel}; padding: 8px 10px;
+                                border-radius: 8px; }}
+        .who {{ color: {row_muted}; font-size: 0.78em; }}
+        .conv-empty {{ color: {row_muted}; }}
+        .compose {{ border: 1px solid {border}; border-radius: 11px;
+                    padding: 4px 6px 4px 10px; background: {p.panel}; }}
+        .reply-box, .reply-box text {{ background: transparent;
+                                       color: {p.foreground}; }}
+        .send {{ border-radius: 99px; min-width: 30px; min-height: 30px;
+                 background: {p.foreground}; color: {p.background};
+                 border: none; box-shadow: none; }}
+        .compose-hint {{ color: {row_muted}; font-size: 0.75em; }}
+        .page {{ background: {p.background}; }}
+        .page-list, .page-side {{ background: {p.panel}; }}
+        .page-list {{ border-right: 1px solid {p.surface}; }}
+        .page-side {{ border-left: 1px solid {p.surface}; padding: 18px; }}
+        .page-title {{ color: {p.foreground}; font-weight: 700;
+                       font-size: 1.3em; }}
+        .detail-title {{ color: {p.foreground}; font-weight: 700;
+                         font-size: 1.45em; font-family: {MONO}; }}
+        .side-title {{ color: {p.foreground}; font-weight: 700;
+                       font-family: {MONO}; font-size: 1.05em; }}
+        .page-sub {{ color: {row_muted}; font-family: {MONO};
+                     font-size: 0.8em; }}
+        .page-note {{ color: {row_muted}; font-size: 0.86em; }}
+        .page-banner {{ color: {amber_tint_text};
+                        background: alpha({p.yellow}, 0.10);
+                        border: 1px solid alpha({p.yellow}, 0.35);
+                        border-radius: 8px; padding: 8px 10px; }}
+        .page-btn {{ border: 1px solid {border}; border-radius: 8px;
+                     background: {p.background}; color: {p.foreground};
+                     box-shadow: none; min-height: 28px; padding: 0 12px; }}
+        .primary-btn {{ background: {p.foreground}; color: {p.background};
+                        border-radius: 8px; border: none; box-shadow: none;
+                        min-height: 28px; padding: 0 12px; font-weight: 600; }}
+        .tabs {{ border-bottom: 1px solid {p.surface}; }}
+        .tab {{ background: transparent; border: none; box-shadow: none;
+                border-radius: 0; color: {row_muted}; padding: 6px 12px;
+                border-bottom: 2px solid transparent; }}
+        .tab:checked {{ color: {p.foreground};
+                        border-bottom-color: {p.foreground}; }}
+        .stat {{ border: 1px solid {p.surface}; border-radius: 10px;
+                 background: {p.panel}; padding: 9px 12px;
+                 min-width: 130px; }}
+        .stat-value {{ color: {p.foreground}; font-family: {MONO};
+                       font-weight: 700; font-size: 1.1em; }}
+        levelbar.warn block.filled {{ background: {p.yellow}; }}
+        levelbar.ok block.filled {{ background: {p.green}; }}
+        .check {{ border: 1px solid {p.surface}; border-radius: 9px;
+                  background: {p.panel}; padding: 8px 12px; }}
+        .check.warn {{ border-color: alpha({p.yellow}, 0.35);
+                       background: alpha({p.yellow}, 0.07); }}
+        .check.bad {{ border-color: alpha({p.red}, 0.4);
+                      background: alpha({p.red}, 0.06); }}
+        .check-icon {{ min-width: 16px; font-weight: 700; }}
+        .check.ok .check-icon {{ color: {p.green}; }}
+        .check.warn .check-icon {{ color: {amber_text}; }}
+        .check.bad .check-icon {{ color: {p.red}; }}
+        .route {{ border: 1px solid {p.surface}; border-radius: 10px;
+                  background: {p.panel}; padding: 10px 12px; }}
+        .route .hop {{ background: {p.surface}; border-radius: 6px;
+                       padding: 3px 8px; font-family: {MONO};
+                       font-size: 0.85em; }}
+        .route .ok {{ color: {p.green}; font-size: 0.8em; }}
+        .route .bad {{ color: {p.red}; font-size: 0.8em; }}
+        .key-grid {{ border: 1px solid {p.surface}; border-radius: 10px; }}
+        .grid-head {{ color: {row_muted}; font-family: {MONO};
+                      font-size: 0.72em; font-weight: 700; padding: 8px 10px;
+                      border-bottom: 1px solid {p.surface}; }}
+        .grid-project {{ color: {p.foreground}; font-weight: 700; }}
+        .grid-key {{ border-radius: 0; padding: 6px 10px; box-shadow: none;
+                     border-bottom: 1px solid {p.surface}; }}
+        .grid-key.on {{ background: {card}; }}
+        .cell {{ font-family: {MONO}; border-bottom: 1px solid {p.surface}; }}
+        .cell.ok, .cell.present, .st.ok, .st.present {{ color: {p.green}; }}
+        .cell.stale, .st.stale {{ color: {amber_text}; }}
+        .cell.miss, .cell.err, .st.miss, .st.err {{ color: {p.red}; }}
+        .cell.na {{ color: {row_muted}; }}
+        .st {{ font-family: {MONO}; font-size: 0.75em; font-weight: 700; }}
+        .ref {{ font-family: {MONO}; font-size: 0.8em; color: {p.foreground};
+                background: {p.background}; border: 1px solid {border};
+                border-radius: 8px; padding: 7px 9px; }}
+        .usage-meter {{ color: {row_muted}; font-family: {MONO};
+                        font-size: 0.78em; }}
+        .usage-meter.hot {{ color: {amber_text}; }}
+        .usage-meter levelbar block.filled {{ background: {p.yellow}; }}
+        .usage-meter levelbar {{ min-width: 50px; }}
+        .list-title {{ color: {p.foreground}; font-weight: 700;
+                       font-size: 1.25em; }}
+        .list-sub {{ color: {row_muted}; font-family: {MONO};
+                     font-size: 0.78em; }}
+        .status-bar {{ background: {p.panel}; border-top: 1px solid {p.surface};
+                       padding: 3px 12px; min-height: 22px; }}
+        .status-text {{ color: {row_muted}; font-family: {MONO};
+                        font-size: 0.78em; }}
+        .status-text.dark {{ color: {p.red}; }}
+        """
         self.style_css = css    # kept for the tests' contrast checks
         provider = Gtk.CssProvider()
         provider.load_from_data(css.encode())
@@ -5971,7 +6278,11 @@ class Conn(Gtk.ApplicationWindow):
         """
         out: list[tuple] = []
         query = self.query()
-        summary = chats.filter_summary(self.filters, self.projects)
+        # The column says what is picked (and the heading above the list
+        # repeats it); the summary row is left for the Needs you toggle, the
+        # one filter set from inside the list.
+        summary = (chats.filter_summary(self.filters, self.projects)
+                   if self.filters.needs_you else "")
         if summary:
             out.append(("summary", summary))
         for label, members in self.chat_sections(shown, now):
@@ -5984,7 +6295,8 @@ class Conn(Gtk.ApplicationWindow):
                 out.append(("section", label))
             # Offline is part of the shape: such a row is built without its
             # kill or star (see _chat_row).
-            out.extend(("chat", chat.id, chat.project, chat.offline)
+            out.extend(("chat", chat.id, chat.project, chat.offline,
+                        self.ask_signature(chat))
                        for chat in members)
         if not shown:
             out.append(("empty", chats.empty_text(self.filters, self.projects,
@@ -6701,6 +7013,7 @@ class Conn(Gtk.ApplicationWindow):
         self.paint_banners(now)
         if self.offline_showing():
             self.paint_offline_page(now)
+        self.paint_navigation(waiting, busy)
 
         if shape == self.shape:
             self.repaint(now)
@@ -6801,6 +7114,377 @@ class Conn(Gtk.ApplicationWindow):
                     self.selecting = True
                     self.list.select_row(row)
                     self.selecting = False
+
+    # -- plan usage ---------------------------------------------------------
+
+    def read_usage(self) -> None:
+        """Each answering machine's last status-line reading, newest per
+        Claude account (usage.by_account). Off the main loop; a machine
+        without the collector simply has nothing to say."""
+        if self.usage_reading or getattr(self, "holding", False) and \
+                not self.order:
+            return
+        try:
+            import usage as usage_mod
+        except ImportError:
+            return
+        targets = [h for h in self.order
+                   if self.rows.get(h, {}).get("state") == "up"]
+        if not targets:
+            return
+        self.usage_reading = True
+
+        def work():
+            got = []
+            for host in targets:
+                try:
+                    reading = usage_mod.read(host)
+                except Exception:       # noqa: BLE001 -- one host, skipped
+                    reading = None
+                if reading is not None:
+                    got.append(reading)
+            return got
+
+        def done(got):
+            self.usage_reading = False
+            self.usage = usage_mod.by_account(got)
+            self.usage_hosts = {u.host: u.account for u in got}
+            self.paint_usage()
+            return False
+
+        threading.Thread(target=lambda: GLib.idle_add(done, work()),
+                         name="usage", daemon=True).start()
+
+    def claude_account(self, host: str) -> str:
+        return self.usage_hosts.get(host, "")
+
+    @staticmethod
+    def account_label(account: str) -> str:
+        low = account.lower()
+        return ("Acme" if "acme" in low else "Widgets" if "widgets" in low
+                else "Personal")
+
+    def paint_usage(self) -> None:
+        box = getattr(self, "usage_box", None)
+        if box is None:
+            return
+        try:
+            import usage as usage_mod
+        except ImportError:
+            return
+        now = time.time()
+        readings = getattr(self, "usage", {})
+        # Only rebuilt when the numbers move: this is called on every render,
+        # and a rebuilt meter loses its tooltip under the pointer.
+        sig = tuple(sorted((a, r.five_now(now) and round(r.five_now(now)),
+                            r.week_now(now) and round(r.week_now(now)),
+                            int(now - r.at) // 60)
+                           for a, r in readings.items()))
+        if sig == getattr(self, "usage_sig", None) and box.get_first_child():
+            return
+        self.usage_sig = sig
+        child = box.get_first_child()
+        while child is not None:
+            after = child.get_next_sibling()
+            box.remove(child)
+            child = after
+        if not readings:
+            setup = Gtk.Button(label="\u2733 plan usage \u00b7 set up")
+            setup.set_has_frame(False)
+            setup.add_css_class("usage-meter")
+            setup.set_tooltip_text(
+                "Show each Claude account's 5-hour and weekly use here. "
+                "Needs a small status-line script on the machines that run "
+                "Claude Code.")
+            setup.connect("clicked", lambda _b: self.usage_setup())
+            box.append(setup)
+            return
+        for account, reading in sorted(readings.items()):
+            five = reading.five_now(now)
+            week = reading.week_now(now)
+            meter = Gtk.Box(spacing=6)
+            meter.add_css_class("usage-meter")
+            if five is not None and five >= 80:
+                meter.add_css_class("hot")
+            name = Gtk.Label(label=self.account_label(account))
+            meter.append(name)
+            if five is not None:
+                bar = Gtk.LevelBar(min_value=0, max_value=100)
+                bar.set_value(max(0, min(100, five)))
+                bar.set_size_request(50, 4)
+                bar.set_valign(Gtk.Align.CENTER)
+                meter.append(bar)
+            words = (f"{round(five)}%" if five is not None else "\u2014") + \
+                (f" \u00b7 wk {round(week)}%" if week is not None else "")
+            meter.append(Gtk.Label(label=words))
+            age = max(0, int(now - reading.at)) // 60
+            meter.set_tooltip_text(
+                f"{account}\n5-hour window: "
+                + (f"{round(five)}% used, resets "
+                   f"{usage_mod.reset_text(reading.five_resets, now)}"
+                   if five is not None else "no reading")
+                + "\nWeek: " + (f"{round(week)}% used, resets "
+                                f"{usage_mod.reset_text(reading.week_resets, now)}"
+                                if week is not None else "no reading")
+                + f"\nAs of {age} min ago, from {reading.host}")
+            box.append(meter)
+
+    def usage_setup(self) -> None:
+        """Ask where to put the collector, then put it there."""
+        try:
+            import usage as usage_mod
+        except ImportError:
+            return
+        up = [h for h in self.order
+              if self.rows.get(h, {}).get("state") == "up"]
+
+        def done(values):
+            where = values["Where"].strip().lower()
+            if where in ("all", "everywhere"):
+                targets = up
+            elif where in ("laptop", "here", "local", "this laptop"):
+                targets = [h for h in up if hosts.is_local(h)]
+            else:
+                targets = [h.strip() for h in where.split(",") if h.strip()]
+            if not targets:
+                return
+            self.notice(f"Setting up plan usage on {len(targets)} "
+                        f"machine(s)\u2026")
+
+            def work():
+                failed = []
+                for host in targets:
+                    try:
+                        usage_mod.install(host)
+                    except Exception as exc:    # noqa: BLE001
+                        failed.append(f"{host}: {exc}")
+                return failed
+
+            def landed(failed):
+                connlog.event(f"usage: collector set up on "
+                              f"{len(targets) - len(failed)} machine(s)")
+                self.notice("Plan usage set up -- numbers appear once Claude "
+                            "next draws its status line"
+                            + (f"; failed on {len(failed)}" if failed else ""))
+                if failed:
+                    connlog.event("usage: " + "; ".join(failed)[:300])
+                GLib.timeout_add_seconds(30, lambda: (self.read_usage(),
+                                                      False)[-1])
+                return False
+            threading.Thread(target=lambda: GLib.idle_add(landed, work()),
+                             name="usage-setup", daemon=True).start()
+        self.ask("Plan usage", [("Where", "all")], done,
+                 heading="plan usage in the status bar", lead="Set up",
+                 hint="Adds a status-line script to Claude Code's settings "
+                      "(~/.claude/settings.json, backed up first) on each "
+                      "machine: it saves the 5-hour and weekly numbers "
+                      "Claude Code already has, and runs any status line you "
+                      "had before. \"all\", \"laptop\", or server names "
+                      "with commas.")
+
+    # -- the navigation column, pages and the status bar --------------------
+
+    def nav_go(self, view: str, arg: str | None = None) -> None:
+        """A click in the navigation column. Each view is the filters and
+        the sidebar mode the old tabs and chips set -- one set of machinery,
+        two ways in."""
+        if view in ("keys", "servers", "files"):
+            self.show_page(view)
+            return
+        self.leave_page()
+        if view == "notes":
+            self.set_sidebar_mode("notes")
+            self.paint_navigation()
+            return
+        keep = chats.Filters(by_project=self.filters.by_project)
+        if view == "starred":
+            wanted = chats.replace(keep, starred=True)
+        elif view == "machine":
+            wanted = chats.replace(keep, server=arg)
+        elif view == "project":
+            wanted = chats.replace(keep, project=arg)
+        else:
+            wanted = keep
+        if self.sidebar_mode != "chats":
+            self.set_sidebar_mode("chats")
+        if wanted != self.filters:
+            self.set_filters(wanted)
+        else:
+            self.paint_navigation()
+
+    def show_page(self, name: str) -> None:
+        """Servers or Keys, across the list's column and the terminal's."""
+        page = self.pages.get(name)
+        if page is None:
+            page = self._make_page(name)
+            if page is None:
+                return
+            self.pages[name] = page
+            self.stack.add_named(page, f"page-{name}")
+        if self.page == "chats":
+            self.before_page = self.stack.get_visible_child()
+        if self.sidebar_mode == "notes":
+            self.notes_pane.flush()
+        self.page = name
+        self.side.set_visible(False)
+        self.stack.set_visible_child(page)
+        if hasattr(page, "refresh"):
+            page.refresh()
+        self.paint_navigation()
+
+    def _make_page(self, name: str):
+        """Built the first time it is opened: neither costs anything until
+        then. Imported here so a fault in one cannot stop the window."""
+        try:
+            if name == "servers":
+                import serverspage
+                return serverspage.ServersPage(self)
+            if name == "keys":
+                import keyspage
+                return keyspage.KeysPage(self)
+            if name == "files":
+                import filespage
+                return filespage.FilesPage(self)
+        except Exception as exc:        # noqa: BLE001 -- shown, not raised
+            connlog.event(f"page {name}: {type(exc).__name__}")
+            self.notice(f"Couldn't open {name}: {exc}")
+        return None
+
+    def open_files(self, host: str, path: str = "~") -> None:
+        """The Files page with this machine on the right, at this folder."""
+        self.show_page("files")
+        page = self.pages.get("files")
+        if page is not None:
+            page.show_at(host, path or "~")
+
+    def leave_page(self) -> None:
+        if self.page == "chats":
+            return
+        self.page = "chats"
+        self.side.set_visible(True)
+        back, self.before_page = self.before_page, None
+        current = self.stack.get_visible_child()
+        if current in self.pages.values():
+            if isinstance(back, Session) and back in self.open.values():
+                self.stack.set_visible_child(back)
+            elif back is not None and back.get_parent() is self.stack \
+                    and back not in self.pages.values():
+                self.stack.set_visible_child(back)
+            else:
+                self.stack.set_visible_child(self.placeholder)
+        self.paint_navigation()
+
+    def _page_followed(self) -> None:
+        """Something else took the right-hand side -- a chat opened from a
+        notification, New chat, ctrl-k: the page is over. And whatever took
+        it, the column's highlight follows at once, not at the next tick."""
+        if hasattr(self, "rail"):
+            self.rail.paint()
+        if self.page == "chats":
+            return
+        if self.stack.get_visible_child() not in self.pages.values():
+            self.page = "chats"
+            self.before_page = None
+            self.side.set_visible(True)
+            self.paint_navigation()
+
+    def keys_attention(self) -> int:
+        page = self.pages.get("keys")
+        return page.attention() if page is not None and \
+            hasattr(page, "attention") else 0
+
+    def paint_navigation(self, waiting: int | None = None,
+                         busy: int | None = None) -> None:
+        """The column, the list's own heading and the status bar."""
+        if not hasattr(self, "rail"):
+            return
+        self.rail.paint()
+        self.paint_sessions()
+        f = self.filters
+        if self.sidebar_mode == "notes":
+            title, sub = "Notes", ""
+        elif self.sidebar_mode == "servers":
+            title, sub = "Servers", ""
+        elif f.server:
+            title = navrail.machine_label(f.server)
+            data = self.rows.get(f.server, {})
+            sub = (self.server_words(f.server)[0]
+                   if f.server in self.rows else "")
+            if not hosts.is_local(f.server) and data.get("target"):
+                sub = sub or data["target"]
+        elif f.project:
+            title = next((p.name for p in self.projects if p.id == f.project),
+                         f.project)
+            servers = next((list(p.servers) for p in self.projects
+                            if p.id == f.project), [])
+            sub = " · ".join(navrail.machine_label(h) for h in servers[:4])
+        elif getattr(f, "starred", False):
+            title, sub = "Starred", ""
+        else:
+            title = "Inbox"
+            needs = sum(1 for c in self.chats if chats.is_needs_you(c))
+            work = sum(1 for c in self.chats
+                       if not c.offline and c.state == agent_state.WORKING)
+            sub = (f"{needs} need you" if needs else "nothing needs you") + \
+                (f" · {work} working" if work else "")
+        if self.list_title.get_text() != title:
+            self.list_title.set_text(title)
+        if self.list_sub.get_text() != sub:
+            self.list_sub.set_text(sub)
+        self.paint_status()
+
+    def _status_bar(self) -> Gtk.Widget:
+        bar = Gtk.Box(spacing=16)
+        bar.add_css_class("status-bar")
+        self.usage_box = Gtk.Box(spacing=14)
+        bar.append(self.usage_box)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        bar.append(spacer)
+        self.status_working = Gtk.Label(label="")
+        self.status_fleet = Gtk.Label(label="")
+        self.status_gate = Gtk.Label(label="")
+        for label in (self.status_working, self.status_fleet,
+                      self.status_gate):
+            label.add_css_class("status-text")
+            bar.append(label)
+        self.status_gate.set_tooltip_text(
+            "The Mac mini: every server is reached through it")
+        return bar
+
+    def paint_status(self) -> None:
+        if not hasattr(self, "status_bar"):
+            return
+        work = sum(1 for c in self.chats
+                   if not c.offline and c.state == agent_state.WORKING)
+        self.status_working.set_text(f"{work} working" if work else "")
+        servers = [h for h in self.order if not hosts.is_local(h)]
+        up = sum(1 for h in servers if self.rows[h]["state"] == "up")
+        dark = sum(1 for h in servers if self.host_dark(h))
+        gate = self.rows.get(navrail.GATEWAY)
+        if gate is not None and self.host_dark(navrail.GATEWAY):
+            self.status_fleet.set_text(f"{len(servers)} servers unknown")
+            self.status_fleet.add_css_class("dark")
+            self.status_gate.set_text("mini ✕ unreachable")
+            self.status_gate.add_css_class("dark")
+        else:
+            self.status_fleet.remove_css_class("dark")
+            if dark:
+                self.status_fleet.set_markup(
+                    f"{up} up \u00b7 <span foreground=\"{self.palette.red}\">"
+                    f"{dark} down</span>")
+            else:
+                self.status_fleet.set_text(f"{up} up")
+            self.status_gate.remove_css_class("dark")
+            if gate is None:
+                self.status_gate.set_text("")
+            else:
+                up_for = (gate.get("uptime") or "").split(",")[0].strip()
+                self.status_gate.set_text(
+                    "mini ● " + (up_for or gate.get("state", "")))
+        hook = getattr(self, "paint_usage", None)
+        if hook is not None:
+            hook()
 
     def _paint_condition(self, up: int, dark: int, unheard: int) -> None:
         total = up + dark + unheard
@@ -7442,6 +8126,7 @@ class Conn(Gtk.ApplicationWindow):
         corner = Gtk.Overlay(margin_start=8, margin_end=10,
                              margin_top=6, margin_bottom=6)
         corner.set_size_request(38, 38)
+        corner.set_valign(Gtk.Align.START)
         corner.set_child(self._tile(project))
         badge = Gtk.Stack()
         badge.set_hhomogeneous(False)
@@ -7532,6 +8217,9 @@ class Conn(Gtk.ApplicationWindow):
         preview.set_ellipsize(Pango.EllipsizeMode.END)
         line.append(preview)
         text.append(line)
+        ask = self.prompt_of(chat)
+        if ask is not None:
+            text.append(self._ask_box(chat, ask))
         box.append(text)
         if not chat.offline:
             self._hover_reveal(row, kill, when)
@@ -7561,6 +8249,154 @@ class Conn(Gtk.ApplicationWindow):
         row.add_controller(menu)
         row.set_child(box)
         return row
+
+    # -- an open chat's header and conversation ---------------------------
+
+    @staticmethod
+    def chat_mode_default() -> str:
+        """Conversation or Terminal, whichever was last chosen."""
+        try:
+            got = CHAT_MODE_STATE.read_text().strip()
+        except OSError:
+            return "conv"
+        return got if got in ("conv", "term") else "conv"
+
+    def set_session_mode(self, session: Session, mode: str) -> None:
+        chrome = getattr(session, "chrome", None)
+        if session.views is None or session.mode == mode:
+            if chrome is not None:
+                chrome.set_mode(session.mode)
+            return
+        session.mode = mode
+        session.views.set_visible_child_name(mode)
+        if chrome is not None:
+            chrome.set_mode(mode)
+        try:
+            CHAT_MODE_STATE.parent.mkdir(parents=True, exist_ok=True)
+            CHAT_MODE_STATE.write_text(mode + "\n")
+        except OSError:
+            pass
+        if mode == "conv":
+            session.conv.refresh(force=True)
+            session.conv.focus()
+        else:
+            session.term.grab_focus()
+
+    def paint_sessions(self) -> None:
+        """The conversation showing, read again when it is due."""
+        current = self.stack.get_visible_child()
+        if isinstance(current, Session) and current.mode == "conv" \
+                and current.conv is not None:
+            current.conv.refresh()
+
+    def send_reply(self, host: str, session: str, text: str,
+                   on_fail=None) -> None:
+        """A reply typed in the conversation, sent the way the phone sends
+        one (starting.send_text), off the main loop."""
+        def work():
+            try:
+                starting.send_text(host, session, text)
+            except starting.StartError as exc:
+                def failed(e=exc):
+                    self.notice(f"Not sent: {e}")
+                    if on_fail is not None:
+                        on_fail()
+                    return False
+                GLib.idle_add(failed)
+                return
+            GLib.idle_add(lambda: (self.recheck(host), False)[-1])
+        threading.Thread(target=work, name="send-reply", daemon=True).start()
+
+    # -- answering a prompt from the list -----------------------------------
+
+    def prompt_of(self, chat) -> dict | None:
+        """The permission prompt a chat is stopped on, read off its screen
+        ({kind, command, options}), or None. Only for a chat that needs you
+        and is live: an offline chat's screen is a memory."""
+        if chat.offline or chat.state != agent_state.NEEDS_YOU:
+            return None
+        screen = self.screen_of(chat.host, chat.session)
+        if not screen:
+            return None
+        try:
+            import agent_api
+            return agent_api.permission_of(screen)
+        except Exception:       # noqa: BLE001 -- a row without buttons
+            return None
+
+    def ask_signature(self, chat) -> tuple | None:
+        ask = self.prompt_of(chat)
+        if ask is None:
+            return None
+        return (ask.get("kind"), ask.get("command", ""),
+                tuple(o["key"] for o in ask.get("options", [])))
+
+    @staticmethod
+    def option_word(index: int, count: int, label: str) -> str:
+        """Claude Code's options as three short words: the first is yes, a
+        "Yes, and don't ask again" is Always, the last is no."""
+        low = label.lower()
+        if index == 0 and low.startswith("yes"):
+            return "Allow"
+        if low.startswith("yes") and ("don't ask" in low or "always" in low
+                                      or "allow all" in low):
+            return "Always"
+        if index == count - 1 and low.startswith("no"):
+            return "Deny"
+        return label if len(label) <= 14 else label[:13] + "\u2026"
+
+    def _ask_box(self, chat, ask: dict) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                      margin_top=6, margin_bottom=4, margin_end=4)
+        box.add_css_class("ask")
+        head = Gtk.Label(label=("Wants to run" if ask.get("kind") ==
+                                "permission" else "Asks"), xalign=0)
+        head.add_css_class("ask-head")
+        box.append(head)
+        what = Gtk.Label(label=ask.get("command") or ask.get("question", ""),
+                         xalign=0)
+        what.add_css_class("ask-what")
+        what.set_ellipsize(Pango.EllipsizeMode.END)
+        what.set_tooltip_text(ask.get("command") or ask.get("question", ""))
+        box.append(what)
+        buttons = Gtk.Box(spacing=6)
+        options = ask.get("options", [])
+        if ask.get("kind") == "permission":
+            for index, option in enumerate(options[:3]):
+                word = self.option_word(index, len(options), option["label"])
+                button = Gtk.Button(label=word)
+                button.add_css_class("ask-btn")
+                if index == 0:
+                    button.add_css_class("ask-yes")
+                button.set_tooltip_text(f"{option['key']}. {option['label']}")
+                button.connect("clicked", lambda _b, c=chat, k=option["key"],
+                               w=word: self.answer_prompt(c, k, w))
+                buttons.append(button)
+        else:
+            button = Gtk.Button(label="Open")
+            button.add_css_class("ask-btn")
+            button.add_css_class("ask-yes")
+            button.connect("clicked", lambda _b, c=chat:
+                           self.open_session(c.host, c.session))
+            buttons.append(button)
+        box.append(buttons)
+        return box
+
+    def answer_prompt(self, chat, key: str, word: str = "") -> None:
+        """Press an option in the chat's session, off the main loop."""
+        host, session = chat.host, chat.session
+
+        def work():
+            try:
+                send_answer(host, session, key)
+                GLib.idle_add(lambda: (self.notice(
+                    f"{word or key} \u2192 {chat.title} on {host}"),
+                    self.recheck(host), False)[-1])
+            except starting.StartError as exc:
+                GLib.idle_add(lambda e=exc: (self.notice(
+                    f"Couldn't answer {chat.title}: {e}"), False)[-1])
+        connlog.event(f"answer {host}/{session}: option {key}")
+        threading.Thread(target=work, name="answer", daemon=True).start()
 
     def _hover_reveal(self, row, shown: Gtk.Widget,
                       hidden: Gtk.Widget | None = None) -> None:
@@ -8523,6 +9359,7 @@ class Conn(Gtk.ApplicationWindow):
                 if not data:
                     continue
                 session["screen"] = data["screen"]
+                session["raw"] = data.get("raw", "")
                 session["agent"] = agent_state.classify(
                     data["screen"], data["commands"], data.get("raw", ""))
                 # The chat metadata rides in the same frame: a star or a

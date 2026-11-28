@@ -724,6 +724,36 @@ def last_match(pattern: re.Pattern, screen: str) -> str:
     return found
 
 
+def suggestion(raw: str) -> str:
+    """Claude Code's suggested next prompt: the dim text in its input box
+    after a turn, which Tab accepts. "" when the box holds none (or holds
+    something you typed, which is drawn at full brightness).
+
+    Read from the raw capture -- the dimness is the whole difference
+    between a suggestion and a draft (see ghost_lines)."""
+    if not raw:
+        return ""
+    ghosts = ghost_lines(raw)
+    if not ghosts:
+        return ""
+    claude = AGENTS[0]
+    lines = strip_ansi(raw).splitlines()
+    rules = [i for i, line in enumerate(lines) if claude._is_rule(line)]
+    if len(rules) < 2:
+        return ""
+    first, last = rules[-2] + 1, rules[-1]
+    inside = list(range(first, last))
+    if not inside or any(i not in ghosts and lines[i].strip()
+                         and re.sub(r"^\s*(?:❯|>)\s*", "", lines[i]).strip()
+                         for i in inside):
+        return ""       # something you typed is there: not a suggestion
+    text = " ".join(lines[i].strip() for i in inside if i in ghosts)
+    text = re.sub(r"^(?:❯|>)\s*", "", text).strip()
+    if not text or claude.PLACEHOLDER.search(text):
+        return ""
+    return text
+
+
 def strip_ansi(text: str) -> str:
     return ANSI.sub("", OSC.sub("", text))
 

@@ -275,6 +275,24 @@ def test_build(tmp: Path) -> None:
           named["data/guess"].title == "guess", named["data/guess"].title)
 
 
+def test_inbox_sections() -> None:
+    now = time.time()
+    rows = [chat("h/idle", now - 60), chat("h/star", now - 30, starred=True),
+            chat("h/work", now - 90), chat("h/ask", now - 500, starred=True)]
+    rows[2].state = A.WORKING
+    rows[3].state = A.NEEDS_YOU
+    got = [(label, [c.session for c in items])
+           for label, items in C.inbox_sections(rows, now)]
+    check("the inbox puts Needs you, then Working, then the rest by day",
+          got == [("Needs you", ["ask"]), ("Working", ["work"]),
+                  ("Starred", ["star"]), ("Today", ["idle"])], str(got))
+    f = C.Filters(starred=True)
+    check("the Starred view keeps only starred chats",
+          [c.session for c in C.visible(rows, f)] == ["star", "ask"]
+          and f.active() and C.Filters.from_json(f.to_json()).starred,
+          str([c.session for c in C.visible(rows, f)]))
+
+
 def test_sections() -> None:
     os.environ["TZ"] = "Australia/Sydney"
     time.tzset()
@@ -995,6 +1013,7 @@ def main() -> int:
         test_projects(tmp)
         test_build(tmp)
         test_sections()
+        test_inbox_sections()
         test_relative_time()
         test_filters(tmp)
         test_by_project()

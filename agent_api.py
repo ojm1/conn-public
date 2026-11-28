@@ -46,6 +46,7 @@ import connlog
 import hosts
 import notes as notes_mod
 import starting
+import terminal
 import transcript
 
 CONFIG_DIR = Path("~/.config/conn").expanduser()
@@ -60,6 +61,22 @@ MAX_BODY = 256 * 1024
 MAX_IMAGE_BODY = 16 * 1024 * 1024
 IMAGE_BYTES = 10 * 1024 * 1024
 IMAGE_TYPES = {"jpg": b"\xff\xd8\xff", "png": b"\x89PNG\r\n\x1a\n"}
+# Any other file (a PDF, a log, a zip): the same size as an image.
+FILE_BYTES = IMAGE_BYTES
+
+
+def safe_filename(name: str) -> str:
+    """A device's file name as something safe to put in a shell script and a
+    path: its last part only, letters, digits, dot, dash and underscore, no
+    leading dot, at most 80 characters, keeping the extension."""
+    base = re.split(r"[\\/]", str(name or ""))[-1]
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).lstrip("._-")
+    if len(base) > 80:
+        stem, dot, ext = base.rpartition(".")
+        ext = ext[:12] if dot else ""
+        base = (stem if dot else base)[:80 - len(ext) - 1].rstrip("._-") \
+            + ("." + ext if ext else "")
+    return base or "file"
 TASK_CAP = 64 * 1024
 REPLY_CAP = transcript.REPLY_CAP     # whole replies, from the transcript
 SSE_PING = 15.0
@@ -556,9 +573,16 @@ class Actions:
     def upload_image(self, host, data: bytes, ext: str) -> str:
         """Put an image from the phone on `host`, in ~/.conn/uploads, and
         return its full path there -- what goes in the reply, since Claude
-        Code reads an image named by its path. One ssh, the file inside the
-        script as base64 (the script is already the ssh's stdin)."""
-        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}.{ext}"
+        Code reads an image named by its path."""
+        return self.upload_file(host, data, f"image.{ext}")
+
+    def upload_file(self, host, data: bytes, filename: str) -> str:
+        """Any file from a device, the same way: saved on `host` in
+        ~/.conn/uploads under a stamped, sanitised version of its own name,
+        and its full path returned. One ssh, the file inside the script as
+        base64 (the script is already the ssh's stdin)."""
+        name = (f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}-"
+                f"{safe_filename(filename)}")
         encoded = base64.encodebytes(data).decode("ascii")
         script = (
             'd="$HOME/.conn/uploads"\n'
@@ -579,7 +603,7 @@ class Actions:
             raise ApiError(502, f"{host} did not answer")
         path = done.stdout.decode("utf-8", "replace").strip().splitlines()
         if done.returncode or not path or not path[-1].endswith(name):
-            raise ApiError(502, f"could not save the image on {host}")
+            raise ApiError(502, f"could not save the file on {host}")
         return path[-1]
 
     def interrupt(self, host, session) -> None:
@@ -898,6 +922,29 @@ class Api:
         connlog.event(f"api: image to {host}/{session} ({len(data) // 1024} KB)")
         return 200, {"path": path}
 
+    @route("POST", f"/chats/{SEGMENT}/{SEGMENT}/files")
+    def chat_file(self, host, session, body, **_):
+        """{"data": base64, "name": "report.pdf"} -> {"path": ...}: any file
+        saved on the chat's server under (a safe version of) its name, for
+        the device to put in its reply."""
+        self._live(host, session)
+        body = body or {}
+        raw = body.get("data")
+        if not isinstance(raw, str) or not raw:
+            raise ApiError(400, "data is the file, base64")
+        name = body.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ApiError(400, "name is the file's name")
+        try:
+            data = base64.b64decode(raw, validate=True)
+        except (binascii.Error, ValueError):
+            raise ApiError(400, "data is not base64")
+        if len(data) > FILE_BYTES:
+            raise ApiError(413, "file too large")
+        path = self.actions.upload_file(host, data, name)
+        connlog.event(f"api: file to {host}/{session} ({len(data) // 1024} KB)")
+        return 200, {"path": path}
+
     @route("POST", f"/chats/{SEGMENT}/{SEGMENT}/approve")
     def chat_approve(self, host, session, body, **_):
         chat = self._live(host, session)
@@ -1133,10 +1180,13 @@ class Handler(BaseHTTPRequestHandler):
             if device is None and not (method == "POST" and parts.path == "/pair"):
                 raise ApiError(401, "not paired")
             image = (device is not None and method == "POST"
-                     and parts.path.endswith("/images"))
+                     and parts.path.endswith(("/images", "/files")))
             body = self._body(MAX_IMAGE_BODY if image else MAX_BODY)
             if method == "GET" and parts.path == "/events":
                 self._events(device)
+                return
+            if method == "GET" and parts.path.startswith("/terminal/"):
+                self._terminal(device, parts)
                 return
             status, data = self.api.call(method, parts.path,
                                          parse_qs(parts.query), body, device)
@@ -1159,6 +1209,55 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, {"error": "the agent hit a problem"})
             except OSError:
                 pass
+
+    # Terminals open at once, across every device: each is an ssh and a pty.
+    terminals = 0
+    terminals_lock = threading.Lock()
+    MAX_TERMINALS = 4
+
+    def _terminal(self, device: str, parts) -> None:
+        """GET /terminal/<host>?session=shell, upgraded to a WebSocket: a
+        terminal on that server (terminal.py). The server must be one the
+        agent watches; the session a plain tmux name."""
+        host = unquote(parts.path[len("/terminal/"):])
+        session = (parse_qs(parts.query).get("session") or ["shell"])[0]
+        with self.api.watch.lock:
+            known = host in self.api.watch.rows
+        if not known:
+            raise ApiError(404, "no such server")
+        if not terminal.SESSION.match(session):
+            raise ApiError(400, "bad session name")
+        key = self.headers.get("Sec-WebSocket-Key") or ""
+        if (self.headers.get("Upgrade") or "").lower() != "websocket" or not key:
+            raise ApiError(426, "a terminal is a WebSocket")
+        try:
+            cols = int((parse_qs(parts.query).get("cols") or ["80"])[0])
+            rows = int((parse_qs(parts.query).get("rows") or ["24"])[0])
+        except ValueError:
+            cols, rows = 80, 24
+        with Handler.terminals_lock:
+            if Handler.terminals >= Handler.MAX_TERMINALS:
+                raise ApiError(429, "too many terminals open")
+            Handler.terminals += 1
+        try:
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", terminal.accept_key(key))
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            self.request.settimeout(terminal.IDLE)
+            connlog.event(f"api: terminal on {host} ({session}) opened")
+            bridge = terminal.Bridge(
+                self.connection, self.rfile, host, session,
+                alive=lambda: bool(self.api.devices.get(device)),
+                cols=cols, rows=rows)
+            bridge.run()
+            connlog.event(f"api: terminal on {host} ({session}) closed")
+        finally:
+            with Handler.terminals_lock:
+                Handler.terminals -= 1
 
     def _events(self, device: str) -> None:
         """Server-sent events until the client goes, or is revoked."""

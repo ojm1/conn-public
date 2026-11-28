@@ -143,6 +143,17 @@ def main() -> int:
     chats.PROJECTS_FILE = state / "projects.toml"
     chats.SEEN_STATE = state / "seen.json"
     chats.KNOWN_STATE = state / "known-chats.json"
+    import navrail
+    navrail.EXPANDED_STATE = state / "rail-expanded.json"
+    # The checks below were written against chats opening as a terminal;
+    # the Conversation view has checks of its own (new_navigation).
+    gui.CHAT_MODE_STATE = state / "chat-mode"
+    import filespage
+    filespage.HIDDEN_STATE = state / "files-show-hidden"
+    gui.CHAT_MODE_STATE.write_text("term\n")
+    # Never a key into a real session from a test.
+    gui.send_answer = lambda host, session, key: WRITES.append(
+        ("answer", host, session, key))
     # Recorded, never run: the recency stamps and stars would otherwise go
     # over ssh (or to tmux) for every chat the window sees.
     hosts.set_chat_option = lambda *args: WRITES.append(args)
@@ -1643,15 +1654,22 @@ def chat_list(window, check, gui, hosts, agent_state, Gtk) -> None:
                 time.sleep(0.01)
 
         mine = chat_order()
+        expected = [c.id for label, members in chats.inbox_sections(
+                        window.visible_chats, time.time())
+                    if label != "Older" for c in members
+                    if not c.id.startswith("local/")]
         check("the chat list shows the chats, newest first in each section",
-              mine[:3] == ["conntest-at/home", "conntest-at/csv",
-                           "conntest-app/telegram"],
-              f"order={mine}")
+              mine == expected and mine[:1] == ["conntest-at/csv"],
+              f"order={mine} expected={expected}")
         check("a plain shell is not a chat",
               "conntest-app/shell" not in chat_order(), f"order={chat_order()}")
         labels = headings()
-        check("sections run Starred, Today, then Earlier this week",
-              labels[:1] == ["STARRED"] and "TODAY" in labels
+        top = [x for x in labels if x in ("NEEDS YOU", "WORKING")]
+        rest = [x for x in labels if x not in ("NEEDS YOU", "WORKING")]
+        check("sections run Needs you and Working, then Starred, Today, "
+              "then Earlier this week",
+              labels[:len(top)] == top and rest[:1] == ["STARRED"]
+              and "TODAY" in labels
               and "EARLIER THIS WEEK" in labels
               and labels.index("TODAY") < labels.index("EARLIER THIS WEEK"),
               f"headings={labels}")
@@ -1973,7 +1991,9 @@ def chat_list(window, check, gui, hosts, agent_state, Gtk) -> None:
               f"shown={shown}")
         summary = [w.get_label() for r in rows(window) for w in walk(r)
                    if isinstance(w, Gtk.Label) and w.has_css_class("summary")]
-        check("says so above the list", summary == ["Only Acme"], f"summary={summary}")
+        check("says so above the list", summary == []
+              and window.list_title.get_text() == "Acme",
+              f"summary={summary} title={window.list_title.get_text()!r}")
         check("and in the footer and the New chat button",
               " of " in window.footnote.get_text()
               and window.new_label.get_text() == "New chat in Acme",
@@ -2242,7 +2262,8 @@ def chat_list(window, check, gui, hosts, agent_state, Gtk) -> None:
         window.key_pressed(None, Gdk.KEY_1, 0, ctrl)
         check("ctrl-1 puts back what was showing",
               window.stack.get_visible_child() is before_main
-              and window.project_chip.get_visible())
+              and window.needs_chip.get_visible()
+              and not window.project_chip.get_visible())
 
         # Waking from sleep: dead masters closed, streams poked, all hosts
         # probed again -- not minutes of nothing connected.
@@ -2311,13 +2332,14 @@ def chat_list(window, check, gui, hosts, agent_state, Gtk) -> None:
             del window.open_session
         top = next(r for r in rows(window) if getattr(r, "chat", None))
         check("enter in the search box opens the first row shown",
-              window.visible_chats[0].id == "conntest-at/csv"
-              and opened_keys == [top.key] == [("conntest-at", "home")],
+              opened_keys == [top.key] and top.key is not None,
               f"opened={opened_keys} top={top.key} "
               f"newest={window.visible_chats[0].id}")
         window.clear_filter()
         new_features(window, check, gui, hosts, agent_state, Gtk, sessions,
                      pump)
+        new_navigation(window, check, gui, hosts, agent_state, Gtk, sessions,
+                       pump)
     finally:
         window.order, window.holding = saved_order, holding
         window.filters = saved_filters
@@ -2327,6 +2349,354 @@ def chat_list(window, check, gui, hosts, agent_state, Gtk) -> None:
         window.load_hosts(connect=False)
         window.set_sidebar_mode("servers")
         window.render()
+
+
+def new_navigation(window, check, gui, hosts, agent_state, Gtk, sessions,
+                   pump) -> None:
+    """The navigation column, the inbox's sections, answering a prompt from
+    the list, the Conversation view, and the Servers and Keys pages."""
+    import chats
+    import health
+    import keys
+    import navrail
+    import transcript
+    import usage
+
+    # -- the column drives the filters ------------------------------------
+    window.nav_go("inbox")
+    check("the navigation column is there and picks the Inbox",
+          window.rail.current() == ("inbox",)
+          and window.list_title.get_text() == "Inbox",
+          f"current={window.rail.current()}")
+    machines = [b.host for b in walk(window.rail)
+                if isinstance(b, Gtk.Button) and hasattr(b, "host")]
+    check("it lists the machines with chats on them",
+          "conntest-at" in machines and "conntest-app" in machines,
+          f"machines={machines}")
+    window.nav_go("machine", "conntest-at")
+    shown = {c.host for c in window.visible_chats}
+    check("a machine shows only its chats, titled by it",
+          window.filters.server == "conntest-at" and shown == {"conntest-at"}
+          and window.list_title.get_text() == "conntest-at"
+          and window.rail.current() == ("machine", "conntest-at"),
+          f"shown={shown} title={window.list_title.get_text()!r}")
+    window.nav_go("project", "acme")
+    check("a project shows only its chats",
+          window.filters.project == "acme" and window.filters.server is None
+          and all(c.project == "acme" for c in window.visible_chats))
+    window.nav_go("starred")
+    check("Starred shows only starred chats",
+          window.filters.starred and window.visible_chats
+          and all(c.starred for c in window.visible_chats),
+          f"shown={[c.id for c in window.visible_chats]}")
+    window.nav_go("inbox")
+    check("and Inbox clears all of that",
+          not window.filters.active() and window.rail.current() == ("inbox",))
+    window.nav_go("notes")
+    check("Notes is the notes, as ctrl-3 was",
+          window.sidebar_mode == "notes" and window.rail.current() == ("notes",))
+    window.nav_go("inbox")
+    check("and back", window.sidebar_mode == "chats")
+
+    # -- a prompt answered from the list -----------------------------------
+    first = sessions["conntest-at"][0]
+    saved = (dict(first["agent"]), first.get("screen"))
+    first["agent"]["state"] = agent_state.NEEDS_YOU
+    first["screen"] = ("● Running the import.\n\n╭──────────╮\n│ Bash command\n"
+                       "│\n│ php artisan import:csv\n│\n│ Do you want to proceed?\n"
+                       "│ ❯ 1. Yes\n│   2. Yes, and don't ask again for php "
+                       "commands\n│   3. No, and tell Claude what to do "
+                       "differently (esc)\n╰──────────╯")
+    window.shape = []
+    window.render()
+    row = row_for(window, ("conntest-at", first["name"]))
+    buttons = {b.get_label(): b for b in walk(row) if isinstance(b, Gtk.Button)
+               and b.has_css_class("ask-btn")} if row is not None else {}
+    check("a chat stopped on a prompt has Allow, Always and Deny on its row",
+          set(buttons) == {"Allow", "Always", "Deny"}, f"buttons={list(buttons)}")
+    labels = [w.get_label() for w in walk(window.list)
+              if isinstance(w, Gtk.Label) and w.has_css_class("section")]
+    check("and it is under Needs you, at the top",
+          labels[:1] == ["NEEDS YOU"], f"headings={labels}")
+    WRITES.clear()
+    if "Allow" in buttons:
+        buttons["Allow"].emit("clicked")
+        pump(lambda: any(w[0] == "answer" for w in WRITES))
+    check("Allow presses option 1 in that session, and nothing else",
+          [w for w in WRITES if w[0] == "answer"]
+          == [("answer", "conntest-at", first["name"], "1")], f"writes={WRITES}")
+    first["agent"].clear()
+    first["agent"].update(saved[0])
+    if saved[1] is None:
+        first.pop("screen", None)
+    else:
+        first["screen"] = saved[1]
+    window.shape = []
+    window.render()
+
+    # -- the Conversation view ----------------------------------------------
+    real_spawn, real_fetch = gui.Session._spawn, transcript.fetch
+    gui.Session._spawn = lambda self: None
+    transcript.fetch = lambda host, session, timeout=0: transcript.Reply(
+        text="Done.", history=[
+            {"role": "you", "text": "export the switches", "at": 0},
+            {"role": "claude", "text": "Done.\n```\nswitches.csv\n```",
+             "at": 0}])
+    gui.CHAT_MODE_STATE.write_text("conv\n")
+    key = ("conntest-at", first["name"])
+    try:
+        window.open_session(*key)
+        window.repaint()
+        view = window.open.get(key)
+        pump(lambda: view is not None and view.conv is not None
+             and view.conv.history)
+        check("a chat opens as a conversation under the chat's own header",
+              view is not None and view.conv is not None
+              and view.mode == "conv"
+              and view.views.get_visible_child_name() == "conv"
+              and [h["role"] for h in view.conv.history] == ["you", "claude"],
+              f"mode={getattr(view, 'mode', None)}")
+        texts = [w.get_label() for w in walk(view.conv)
+                 if isinstance(w, Gtk.Label)] if view else []
+        check("with your words and Claude's, code in its own block",
+              "export the switches" in texts and "switches.csv" in texts,
+              f"texts={texts[:8]}")
+        # A reread adds what is new and leaves what is drawn alone -- a
+        # rebuild jumped the view and lost your place.
+        kept = list(view.conv.drawn_widgets)
+        view.conv.history = view.conv.history + [
+            {"role": "claude", "text": "## Next\n**All** done.", "at": 0}]
+        view.conv.draw()
+        check("a new message is added under the ones already drawn",
+              view.conv.drawn_widgets[:len(kept)] == kept
+              and len(view.conv.drawn_widgets) == len(kept) + 1)
+        texts = [w.get_label() for w in walk(view.conv.drawn_widgets[-1])
+                 if isinstance(w, Gtk.Label)]
+        check("and Claude's Markdown is drawn, not shown as marks",
+              any("<b>All</b>" in (t or "") for t in texts)
+              and not any("**" in (t or "") for t in texts), f"texts={texts}")
+        # Where it is drawn is checked in test_conversation.py, in a window
+        # that is actually on screen; this one is never laid out.
+        # Claude's suggested next prompt: offered in the empty box, Tab
+        # takes it, as in the terminal.
+        chrome = view.chrome
+        chrome.reply_view.get_buffer().set_text("")
+        chrome.suggested = "run the full test suite"
+        took = chrome.take_suggestion()
+        check("Tab takes Claude's suggested next prompt into the reply box",
+              took and chrome.text() == "run the full test suite")
+        check("but never over something you have typed",
+              not chrome.take_suggestion())
+        chrome.reply_view.get_buffer().set_text("")
+        chrome.suggested = ""
+        # A file pasted or dropped goes up to the chat's server; its path
+        # goes in the box.
+        import attach
+        real_upload = attach.upload
+        uploads = []
+        attach.upload = lambda host, items: (uploads.append(
+            (host, [n for _d, n in items])),
+            [f"/home/u/.conn/uploads/x-{n}" for _d, n in items])[-1]
+        try:
+            view.chrome.reply_view.get_buffer().set_text("look at")
+            view.chrome.attach([(b"\x89PNG", "shot.png")])
+            pump(lambda: "shot.png" in view.chrome.text())
+            check("an attached file is uploaded to the chat's server and its "
+                  "path put in the reply",
+                  uploads == [("conntest-at", ["shot.png"])]
+                  and view.chrome.text() == "look at "
+                  "/home/u/.conn/uploads/x-shot.png ",
+                  f"uploads={uploads} text={view.chrome.text()!r}")
+            view.chrome.reply_view.get_buffer().set_text("")
+        finally:
+            attach.upload = real_upload
+        # What you type shows at once, marked, until the transcript has it.
+        view.chrome.reply_view.get_buffer().set_text("and the dimmers too")
+        real_send = gui.starting.send_text
+        gui.starting.send_text = lambda *a, **k: None
+        chat = window.chat_index.get(f"conntest-at/{first['name']}")
+        was_state, was_offline = chat.state, chat.offline
+        chat.state, chat.offline = agent_state.WORKING, False
+        try:
+            view.chrome.send()
+            texts = [w.get_label() for w in walk(view.conv)
+                     if isinstance(w, Gtk.Label)]
+            check("a message you send shows in the conversation at once",
+                  "and the dimmers too" in texts
+                  and any(t.startswith("You \u00b7 sending") for t in texts),
+                  f"texts={texts[-6:]}")
+            pump(lambda: view.conv.pending
+                 and view.conv.pending[0]["state"] != "sending")
+            texts = [w.get_label() for w in walk(view.conv)
+                     if isinstance(w, Gtk.Label)]
+            check("marked queued while Claude is mid-turn",
+                  any("queued" in (t or "") for t in texts), f"texts={texts[-6:]}")
+            view.conv.paint_working(chat)
+            check("and a working line says Claude is busy",
+                  view.conv.working.get_visible()
+                  and view.conv.working_text.get_text().startswith("\u2733"),
+                  f"visible={view.conv.working.get_visible()} "
+                  f"text={view.conv.working_text.get_text()!r} "
+                  f"state={chat.state}")
+        finally:
+            gui.starting.send_text = real_send
+            chat.state, chat.offline = was_state, was_offline
+        window.set_session_mode(view, "term")
+        check("Terminal shows the live terminal, and is remembered",
+              view.views.get_visible_child_name() == "term"
+              and gui.CHAT_MODE_STATE.read_text().strip() == "term"
+              and view.chrome.term_button.get_active())
+        window.close_session(view)
+    finally:
+        gui.Session._spawn, transcript.fetch = real_spawn, real_fetch
+        gui.CHAT_MODE_STATE.write_text("term\n")
+
+    # -- Servers and Keys pages -----------------------------------------------
+    real_check, real_route = health.check, health.route
+    health.check = lambda host, timeout=20: {
+        "os": "Ubuntu 24.04", "disk_pct": 91, "load1": 0.2, "cpus": 2,
+        "claude": "2.1.300", "claude_account": "Acme Corp", "tmux": "3.4",
+        "tmux_mouse": "off", "tmux_history": 50000, "uptime_s": 1000,
+        "host": host, "rtt_ms": 80}
+    health.route = lambda host, gateway=None, timeout=15: [(host, 80.0, None)]
+    before = window.stack.get_visible_child()
+    try:
+        window.nav_go("servers")
+        page = window.pages.get("servers")
+        check("Servers is a page across the list and the main area",
+              page is not None and window.stack.get_visible_child() is page
+              and not window.side.get_visible() and window.page == "servers")
+        live = next((h for h in window.order
+                     if window.rows.get(h, {}).get("state") == "up"), None)
+        page.pick(live)
+        pump(lambda: live in page.info)
+        titles = [i.title for i in page.issues(live)]
+        check("it reads a server's health and says what to fix",
+              any("Disk 91%" in t for t in titles)
+              and any("mouse" in t for t in titles),
+              f"issues={titles} host={live} states="
+              f"{[(h, window.rows.get(h, {}).get('state')) for h in window.order]}")
+        window.nav_go("inbox")
+        check("leaving it puts the list and what was showing back",
+              window.side.get_visible() and window.page == "chats"
+              and window.stack.get_visible_child() is before)
+    finally:
+        health.check, health.route = real_check, real_route
+
+    real = (keys.load, keys.accounts, keys.env_names, keys.save)
+    cfg = keys.Config(keys={"MISSIVE_API_KEY": keys.Key(
+        name="MISSIVE_API_KEY", project="acme", ref="op://Private/M/credential",
+        account="my.1password.com", targets=["conntest-at:~/app/.env"])},
+        accounts={})
+    keys.load = lambda path=None: cfg
+    keys.accounts = lambda **_k: (_ for _ in ()).throw(
+        keys.OpError(keys.INTEGRATION_HINT))
+    keys.env_names = lambda host, path: []
+    keys.save = lambda c, path=None: None
+    try:
+        window.nav_go("keys")
+        page = window.pages.get("keys")
+        pump(lambda: page is not None and page.status.get(
+            ("MISSIVE_API_KEY", "conntest-at:~/app/.env")) == keys.MISS)
+        check("Keys shows a key missing from the file it belongs in",
+              page is not None and page.status.get(
+                  ("MISSIVE_API_KEY", "conntest-at:~/app/.env")) == keys.MISS
+              and window.keys_attention() == 1,
+              f"status={getattr(page, 'status', None)}")
+        pump(lambda: page.banner.get_visible())
+        check("and says how to let Conn reach 1Password when it can't",
+              page.banner.get_visible()
+              and "Integrate with 1Password CLI" in page.banner.get_text())
+        window.nav_go("inbox")
+    finally:
+        keys.load, keys.accounts, keys.env_names, keys.save = real
+
+    # -- Files ----------------------------------------------------------------
+    import files as F
+    import tempfile as _t
+    far = Path(_t.mkdtemp(prefix="conn-test-files-"))
+    (far / "site").mkdir()
+    (far / "site" / "index.php").write_text("<?php\n")
+    (far / "notes.txt").write_text("hi\n")
+    real_argv = F._argv
+    F._argv = lambda host, cmd: (["env", f"HOME={far}", "sh", "-c", cmd]
+                                 if not hosts.is_local(host)
+                                 else real_argv(host, cmd))
+    asked = []
+    real_ask = window.ask
+    window.ask = lambda title, fields, done, **k: asked.append((title, done, k))
+    try:
+        target = next(h for h in window.order if not hosts.is_local(h))
+        window.open_files(target, "~")
+        page = window.pages.get("files")
+        pump(lambda: page is not None and [e.name for e in page.right.entries]
+             == ["site", "notes.txt"])
+        check("Files shows a server's folder, folders first",
+              window.page == "files" and page.right.host == target
+              and [e.name for e in page.right.entries] == ["site", "notes.txt"]
+              and page.right.path == str(far.resolve()),
+              f"entries={[e.name for e in getattr(page, 'right').entries]}")
+        drop = Path(_t.mkdtemp(prefix="conn-test-files-down-"))
+        page.left.go(str(drop))
+        pump(lambda: page.left.path == str(drop.resolve()) and not
+             page.left.loading)
+        rows = list(page.right._rows())
+        page.right.list.select_row(rows[0])
+        page.copy_across(page.right)
+        def finished():
+            first = page.queue.get_first_child()
+            return first is not None and "done" in first.meta.get_text()
+        pump(finished, 8.0)
+        first = page.queue.get_first_child()
+        check("copying across brings a folder down, the queue shows it done",
+              (drop / "site" / "index.php").exists()
+              and (drop / "site" / "index.php").read_text() == "<?php\n"
+              and finished(),
+              f"meta={first.meta.get_text() if first else None!r} "
+              f"there={list(drop.rglob('*'))}")
+        page.right.list.unselect_all()
+        page.right.list.select_row(list(page.right._rows())[1])
+        page.delete(page.right)
+        check("delete asks first, and nothing goes until you say so",
+              asked and asked[-1][0] == "Delete" and (far / "notes.txt").exists()
+              and "can't be undone" in asked[-1][2].get("hint", ""))
+        asked[-1][1]({})
+        pump(lambda: not (far / "notes.txt").exists())
+        check("and once you do, only what was picked goes",
+              not (far / "notes.txt").exists() and (far / "site").exists())
+        page.right.list.select_row(list(page.right._rows())[0])
+        page.copy(page.right, ["site"], page.left)
+        pump(lambda: len(asked) >= 2 and asked[-1][0] == "Replace?")
+        check("copying over something already there asks first",
+              asked[-1][0] == "Replace?" and "site" in asked[-1][2].get("hint", ""))
+        window.nav_go("inbox")
+    finally:
+        F._argv = real_argv
+        window.ask = real_ask
+        import shutil as _sh
+        _sh.rmtree(far, ignore_errors=True)
+        _sh.rmtree(drop, ignore_errors=True)
+
+    # -- the status bar -----------------------------------------------------
+    real_read = usage.read
+    usage.read = lambda host, timeout=15: usage.Usage(
+        account="Acme Corp", five_pct=88.0, five_resets=int(time.time()) + 600,
+        week_pct=40.0, week_resets=int(time.time()) + 90000,
+        at=int(time.time()), host=host)
+    try:
+        window.usage_reading = False
+        window.read_usage()
+        pump(lambda: bool(window.usage))
+        meters = [w.get_label() for w in walk(window.usage_box)
+                  if isinstance(w, Gtk.Label)]
+        check("the status bar shows each Claude account's use",
+              "Acme" in meters and "88% \u00b7 wk 40%" in meters,
+              f"meters={meters}")
+    finally:
+        usage.read = real_read
+        window.usage = {}
+        window.usage_sig = None
+        window.paint_usage()
 
 
 def new_features(window, check, gui, hosts, agent_state, Gtk, sessions,

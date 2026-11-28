@@ -404,6 +404,57 @@ def test_https(tmp: Path) -> None:
               request("POST", "/notes", None)[0] in (400,))
 
         import socket
+        import terminal as TM
+
+        def upgrade(path, auth=True):
+            raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+            tls = client.wrap_socket(raw, server_hostname="x")
+            lines = [f"GET {path} HTTP/1.1", "Host: x", "Upgrade: websocket",
+                     "Connection: Upgrade", "Sec-WebSocket-Version: 13",
+                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="]
+            if auth:
+                lines.append(f"Authorization: Bearer {token}")
+            tls.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+            return tls
+
+        real_argv = TM.argv
+        TM.argv = lambda host, session: ["sh", "-c", "echo term-$0-ok", session]
+        with watch.lock:
+            watch.rows["web"] = {"state": "up"}
+        try:
+            tls = upgrade("/terminal/web?session=shell&cols=90&rows=20")
+            got = b""
+            tls.settimeout(5)
+            try:
+                while b"term-shell-ok" not in got:
+                    piece = tls.recv(4096)
+                    if not piece:
+                        break
+                    got += piece
+            except OSError:
+                pass
+            tls.close()
+            check("HTTPS: a terminal upgrades to a WebSocket and runs",
+                  got.startswith(b"HTTP/1.1 101")
+                  and b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in got
+                  and b"term-shell-ok" in got, repr(got[:300]))
+            tls = upgrade("/terminal/web", auth=False)
+            check("HTTPS: a terminal needs a paired device",
+                  tls.recv(200).startswith(b"HTTP/1.1 401"))
+            tls.close()
+            tls = upgrade("/terminal/nowhere")
+            check("HTTPS: only a server the agent knows",
+                  tls.recv(200).startswith(b"HTTP/1.1 404"))
+            tls.close()
+            tls = upgrade("/terminal/web?session=a;b")
+            check("HTTPS: and only a plain session name",
+                  tls.recv(200).startswith(b"HTTP/1.1 400"))
+            tls.close()
+        finally:
+            TM.argv = real_argv
+            with watch.lock:
+                watch.rows.pop("web", None)
+
         raw = socket.create_connection(("127.0.0.1", port), timeout=10)
         tls = client.wrap_socket(raw, server_hostname="x")
         tls.sendall(b"POST /pair HTTP/1.1\r\nHost: x\r\n"
@@ -621,6 +672,36 @@ def test_images(tmp: Path) -> None:
         big = b"\xff\xd8\xff" + b"0" * (API.IMAGE_BYTES + 1)
         check("images: too large is refused",
               call({"type": "jpg", "data": B.b64encode(big).decode()})[0] == 413)
+        actions.upload_file = API.Actions.upload_file.__get__(actions)
+
+        def send(body):
+            try:
+                return api.call("POST", "/chats/web/export/files", {}, body, phone)
+            except API.ApiError as exc:
+                return exc.status, str(exc)
+        pdf = b"%PDF-1.4 " + bytes(range(256)) * 10
+        status, got = send({"name": "Q3 report (final).pdf",
+                            "data": B.b64encode(pdf).decode()})
+        saved = Path(got["path"]) if status == 200 else None
+        check("files: any file is saved on the chat's server under its name",
+              saved is not None and saved.parent == home / ".conn" / "uploads"
+              and saved.read_bytes() == pdf
+              and saved.name.endswith("-Q3_report_final_.pdf"), repr((status, got))[:200])
+        status, got = send({"name": "../../.ssh/authorized_keys'; rm -rf ~",
+                            "data": B.b64encode(b"x").decode()})
+        saved = Path(got["path"]) if status == 200 else None
+        check("files: a hostile name stays a plain name in the uploads folder",
+              saved is not None and saved.parent == home / ".conn" / "uploads"
+              and "'" not in saved.name and " " not in saved.name
+              and (home / ".ssh").exists() is False, repr((status, got))[:200])
+        check("files: a name is needed",
+              send({"name": "", "data": B.b64encode(b"x").decode()})[0] == 400)
+        check("files: too large is refused",
+              send({"name": "a.bin", "data": B.b64encode(b"0" * (API.FILE_BYTES + 1)).decode()})[0] == 413)
+        check("files: names are cut short but keep their extension",
+              API.safe_filename("x" * 200 + ".tar.gz").endswith(".gz")
+              and len(API.safe_filename("x" * 200 + ".tar.gz")) <= 80
+              and API.safe_filename("...") == "file")
     finally:
         H.run_argv = real
 

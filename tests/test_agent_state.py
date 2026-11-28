@@ -296,6 +296,19 @@ def main() -> int:
         if not ok:
             print(f"     expected {expected}")
 
+    # Claude's suggested next prompt (Tab in the terminal), read off the dim
+    # text in its box -- and never a draft you typed.
+    for fixture, want in (("claude_suggestion.txt", "delete the test job 113"),
+                          ("claude_typed_draft.txt", ""),
+                          ("claude_recap.txt", "")):
+        got = A.suggestion((FIXTURES / fixture).read_text())
+        ok = got == want
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} suggestion in {fixture}: {got!r}")
+    ok = A.suggestion("") == ""
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} no screen, no suggestion")
+
     for name, fixture, expected in RAW_CASES:
         raw = (FIXTURES / fixture).read_text()
         result = A.classify(A.strip_ansi(raw), ["claude"], raw)

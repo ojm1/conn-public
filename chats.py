@@ -262,7 +262,7 @@ def title_for(options: dict, pane_title: str, session: str,
     Claude's title is the name because it holds still: it is set from the
     conversation's first topic and kept. @conn_autotitle (retitle.py) follows
     whatever the chat did last, so as the name it changed under you -- "Privacy
-    policy scan" one hour, "Launch plan" the next, for the same Breeze site
+    policy scan" one hour, "Launch plan" the next, for the same Widgets site
     chat. It is the row's second line now (Chat.activity), and the name only
     while Claude has not named the chat itself.
 
@@ -497,13 +497,16 @@ class Filters:
     project: str | None = None
     server: str | None = None
     needs_you: bool = False
+    # Only starred chats: the Starred view in the navigation column.
+    starred: bool = False
     # Not a filter but how the list is laid out: one section per project in
     # projects.toml order, rows in a fixed order, instead of by time. Kept
     # here so it is remembered with the chips and survives them changing.
     by_project: bool = False
 
     def active(self) -> bool:
-        return bool(self.project or self.server or self.needs_you)
+        return bool(self.project or self.server or self.needs_you
+                    or self.starred)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
@@ -525,6 +528,7 @@ class Filters:
                    server=server if isinstance(server, str) and server
                    else None,
                    needs_you=data.get("needs_you") is True,
+                   starred=data.get("starred") is True,
                    by_project=data.get("by_project") is True)
 
     def valid_for(self, projects: list[Project]) -> "Filters":
@@ -535,7 +539,8 @@ class Filters:
         servers = {host for project in projects for host in project.servers}
         return Filters(project=self.project if self.project in ids else None,
                        server=self.server if self.server in servers else None,
-                       needs_you=self.needs_you, by_project=self.by_project)
+                       needs_you=self.needs_you, starred=self.starred,
+                       by_project=self.by_project)
 
 
 def load_filters(path: Path = FILTERS_STATE) -> Filters:
@@ -577,7 +582,8 @@ def toggle_by_project(filters: Filters) -> Filters:
 
 def in_scope(chat: Chat, filters: Filters) -> bool:
     return ((not filters.project or chat.project == filters.project)
-            and (not filters.server or chat.host == filters.server))
+            and (not filters.server or chat.host == filters.server)
+            and (not getattr(filters, "starred", False) or chat.starred))
 
 
 def matches(chat: Chat, query: str,
@@ -663,6 +669,26 @@ def sections(chats: list[Chat], now: float,
             for label in SECTIONS if grouped[label]]
 
 
+def inbox_sections(chats: list[Chat], now: float,
+                   tz: tzinfo | None = None) -> list[tuple[str, list[Chat]]]:
+    """The inbox: what wants you first, then what is busy, then the rest by
+    day as sections() lays them out. A chat is under one heading only --
+    the first that fits, in that order -- so a starred chat that needs you
+    is under Needs you, where it is worth seeing."""
+    needs = [c for c in chats if is_needs_you(c)]
+    taken = {id(c) for c in needs}
+    working = [c for c in chats if id(c) not in taken and not c.offline
+               and c.state == agent_state.WORKING]
+    taken |= {id(c) for c in working}
+    out: list[tuple[str, list[Chat]]] = []
+    if needs:
+        out.append(("Needs you", sorted(needs, key=sort_key)))
+    if working:
+        out.append(("Working", sorted(working, key=sort_key)))
+    out += sections([c for c in chats if id(c) not in taken], now, tz)
+    return out
+
+
 def project_key(chat: Chat):
     """Where a chat sits inside its project's section: starred first, then
     by title. Nothing about time, so a row stays put while it works."""
@@ -735,6 +761,8 @@ def filter_summary(filters: Filters, projects: list[Project]) -> str:
         parts.append(filters.server)
     if filters.needs_you:
         parts.append("needs you")
+    if getattr(filters, "starred", False):
+        parts.append("starred")
     return "Only " + ", ".join(parts) if parts else ""
 
 

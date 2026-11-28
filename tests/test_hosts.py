@@ -33,6 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import agent_state  # noqa: E402
 import hosts  # noqa: E402
 
 # A per-run boundary token, the shape watch_screens mints.
@@ -401,6 +402,14 @@ def live_tmux_checks(check: Checks) -> None:
             subprocess.run([tmux, "new-session", "-d", "-s", name,
                             "-x", "80", "-y", "20", "-c", "/tmp", "sh"],
                            check=True)
+        # A chat as Conn started them before set -m: bash in the
+        # foreground, Claude its child. "claude" here is sleep under that
+        # name, which is what ps's comm column shows for the real one.
+        fake_dir = Path(tempfile.mkdtemp(prefix="conn-fake-claude-"))
+        (fake_dir / "claude").symlink_to(shutil.which("sleep"))
+        subprocess.run([tmux, "new-session", "-d", "-s", "wrapped", "-x", "80",
+                        "-y", "20", "-c", "/tmp", "bash", "-c",
+                        '"$0" 60; :', str(fake_dir / "claude")], check=True)
         hostile = "line one\nline two | ; $(x) `y` 'z' \"w\" ~ #{session_name};"
         hosts.set_chat_option("local", "chat", "title", hostile)
         hosts.set_chat_option("local", "chat", "starred", "1")
@@ -423,6 +432,13 @@ def live_tmux_checks(check: Checks) -> None:
 
         row = hosts.probe("local")
         by_name = {s["name"]: s for s in row["sessions"]}
+        check("a shell whose child is Claude is Claude, not a shell",
+              by_name.get("wrapped", {}).get("agent", {}).get("state")
+              != agent_state.SHELL
+              and by_name.get("shell", {}).get("agent", {}).get("state")
+              == agent_state.SHELL,
+              repr({k: v.get("agent", {}).get("state") for k, v in by_name.items()}))
+        by_name.pop("wrapped", None)
         check("the live probe sees both sessions and our home",
               set(by_name) == {"chat", "shell"}
               and row["home"] == os.environ.get("HOME")
@@ -445,6 +461,12 @@ def live_tmux_checks(check: Checks) -> None:
         proc = hosts.watch_screens("local", 0.2)
         try:
             first = read_frame(proc)
+            check("and the live stream reads it as claude too",
+                  first is not None
+                  and first.get("wrapped", {}).get("commands") == ["claude"],
+                  repr((first or {}).get("wrapped", {}).get("commands")))
+            if first is not None:
+                first.pop("wrapped", None)
             check("the live stream carries the same sessions as the probe",
                   first is not None and set(first) == set(by_name),
                   f"frame={sorted(first or {})}")

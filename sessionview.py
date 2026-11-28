@@ -21,6 +21,8 @@ import agent_state
 import chats
 import hosts
 import starting
+import attach
+import conversation
 
 PILL = {
     "needs": ("Needs you", "pill-amber"),
@@ -112,6 +114,25 @@ class ChatChrome:
         left.append(meta)
         header.append(left)
 
+        # Conversation | Terminal: the same chat read as messages, or the
+        # live terminal. The header and reply box serve both.
+        seg = Gtk.Box(spacing=0)
+        seg.add_css_class("seg")
+        seg.set_valign(Gtk.Align.CENTER)
+        self.conv_button = Gtk.ToggleButton(label="Conversation")
+        self.term_button = Gtk.ToggleButton(label="Terminal")
+        self.term_button.set_group(self.conv_button)
+        for button in (self.conv_button, self.term_button):
+            button.add_css_class("seg-button")
+            seg.append(button)
+        self.conv_button.set_tooltip_text("The chat as messages (ctrl-`)")
+        self.term_button.set_tooltip_text("The live terminal (ctrl-`)")
+        self.conv_button.connect("toggled", lambda b: b.get_active()
+                                 and win.set_session_mode(session, "conv"))
+        self.term_button.connect("toggled", lambda b: b.get_active()
+                                 and win.set_session_mode(session, "term"))
+        header.append(seg)
+
         self.preview_link = Gtk.Button(label="Open preview")
         self.preview_link.add_css_class("start")
         self.preview_link.set_valign(Gtk.Align.CENTER)
@@ -162,6 +183,13 @@ class ChatChrome:
         self.reply_view.get_buffer().connect(
             "changed", lambda b: self.reply_hint.set_visible(
                 b.get_char_count() == 0))
+        # Claude's suggested next prompt, as the terminal shows it dim in
+        # its box: offered here as the placeholder, Tab to take it.
+        self.suggested = ""
+        hint_click = Gtk.GestureClick()
+        hint_click.connect("pressed", lambda *_a: self.take_suggestion())
+        self.reply_hint.set_can_target(True)
+        self.reply_hint.add_controller(hint_click)
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self._reply_key)
         self.reply_view.add_controller(keys)
@@ -181,11 +209,44 @@ class ChatChrome:
         foot.append(send)
         reply.append(foot)
 
+        # The terminal goes into a stack beside the conversation.
+        session.remove(session.term_scroller)
+        views = Gtk.Stack()
+        views.set_transition_type(Gtk.StackTransitionType.NONE)
+        views.set_vexpand(True)
+        views.set_hexpand(True)
+        views.add_named(session.term_scroller, "term")
+        session.conv = conversation.ConversationView(win, session.host,
+                                                     session.name)
+        views.add_named(session.conv, "conv")
+        session.views = views
+        session.append(views)
+        self.git: dict = {}
+        self.git_at = 0.0
+        self.git_busy = False
+
         session.prepend(self.recap)
         session.prepend(header)
         session.append(reply)
+        # Files dropped anywhere on the chat go the same way as a paste.
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("drop", lambda _t, value, _x, _y: (
+            self.attach(attach.from_files(value.get_files())), True)[-1])
+        session.add_controller(drop)
+        mode = win.chat_mode_default()
+        session.mode = mode
+        views.set_visible_child_name(mode)
+        self.set_mode(mode)
+        if mode == "conv":
+            GLib.idle_add(lambda: (session.conv.refresh(force=True),
+                                   False)[-1])
         self.header = header
         self.reply = reply
+
+    def set_mode(self, mode: str) -> None:
+        button = self.conv_button if mode == "conv" else self.term_button
+        if not button.get_active():
+            button.set_active(True)
 
     # -- painting ------------------------------------------------------------
 
@@ -205,18 +266,59 @@ class ChatChrome:
             self.dot.remove_css_class(tone)
         self.dot.add_css_class(self.win.host_tone(chat.host))
         folder = home_relative(chat.path, home) if chat.path else "~"
-        self.meta.set_text(meta_line(chat, folder, now))
+        line = GLib.markup_escape_text(meta_line(chat, folder, now))
+        if self.git.get("branch"):
+            line += " / " + GLib.markup_escape_text(self.git["branch"])
+            if self.git.get("added") or self.git.get("removed"):
+                p = self.win.palette
+                line += (f'  <span foreground="{p.green}">+{self.git["added"]}'
+                         f'</span> <span foreground="{p.red}">'
+                         f'\u2212{self.git["removed"]}</span>')
+        if self.meta.get_label() != line:
+            self.meta.set_markup(line)
+        self._ask_git(chat)
         recap = ((row_session or {}).get("agent") or {}).get("recap", "")
         if recap and recap != self.last_recap:
             self.last_recap = recap
             self.recap.set_text(f"※ {recap}")
         self.recap.set_visible(bool(self.last_recap))
+        # The suggestion, while Claude is idle and waiting for you.
+        offer = ""
+        if chat.state == agent_state.READY and not chat.offline:
+            offer = agent_state.suggestion((row_session or {}).get("raw", ""))
+        if offer != self.suggested:
+            self.suggested = offer
+            self.reply_hint.set_text(f"Tab \u21b9  {offer}" if offer
+                                     else "Reply to Claude")
+            self.reply_hint.set_tooltip_text(
+                "Claude's suggested next step -- Tab (or click) to use it, "
+                "then Enter to send" if offer else None)
         links = hosts.screen_links((row_session or {}).get("screen", ""))
         web = [u for u in links if u.startswith(("http://", "https://"))]
         if web and web[-1] != self.url:
             self.url = web[-1]
             self.preview_link.set_tooltip_text(self.url)
         self.preview_link.set_visible(bool(self.url))
+
+    def _ask_git(self, chat) -> None:
+        """The branch and uncommitted lines, asked for now and then (an
+        ssh), never on the main loop."""
+        if self.git_busy or not chat.path or chat.offline \
+                or time.monotonic() - self.git_at < 60:
+            return
+        self.git_busy = True
+        host, path = chat.host, chat.path
+
+        def work():
+            got = conversation.git_context(host, path)
+
+            def done():
+                self.git, self.git_busy = got, False
+                self.git_at = time.monotonic()
+                return False
+            GLib.idle_add(done)
+        import threading
+        threading.Thread(target=work, name="git-context", daemon=True).start()
 
     def _open_preview(self) -> None:
         if self.url:
@@ -235,6 +337,9 @@ class ChatChrome:
                          lambda: self.win.toggle_chat_star(self.cid)),
                         ("Rename…", "F2", lambda: self.win.rename_chat(self.cid))]
         entries += [
+            ("Files in this folder", "",
+             lambda: self.win.open_files(host, chat.path if chat is not None
+                                         and chat.path else "~")),
             ("Open in a new window", "",
              lambda: hosts.launch(hosts.connect_argv(host, name))),
             ("Close the view", "ctrl-shift-w", self.win.close_visible),
@@ -251,12 +356,75 @@ class ChatChrome:
 
     # -- replying ------------------------------------------------------------
 
+    def attach(self, items) -> None:
+        """Upload files to the chat's server and put their paths in the box
+        (or, in Terminal, type them at the prompt)."""
+        if not items:
+            self.win.notice("Nothing to attach there (folders and files "
+                            "over 40 MB are left out)")
+            return
+        names = ", ".join(n for _d, n in items)
+        self.reply_note.set_text(f"Uploading {names}\u2026")
+        host = self.session.host
+
+        def work():
+            try:
+                GLib.idle_add(landed, attach.upload(host, items), "")
+            except Exception as exc:    # noqa: BLE001 -- landed must run
+                GLib.idle_add(landed, [], str(exc))
+
+        def landed(paths, error):
+            self.reply_note.set_text(
+                "Enter sends, Shift+Enter for a new line, Esc interrupts")
+            if error:
+                self.win.notice(f"Not attached: {error}")
+                return GLib.SOURCE_REMOVE
+            words = " ".join(paths) + " "
+            if self.session.mode == "term":
+                self.session.term.feed_child(words.encode())
+                self.session.term.grab_focus()
+            else:
+                buf = self.reply_view.get_buffer()
+                if buf.get_char_count():
+                    end = buf.get_end_iter()
+                    prev = end.copy()
+                    if prev.backward_char() and not prev.get_char().isspace():
+                        buf.insert(end, " ")
+                buf.insert(buf.get_end_iter(), words)
+                self.reply_view.grab_focus()
+            self.win.notice(f"Attached {len(paths)} file"
+                            f"{'s' if len(paths) != 1 else ''} on {host}")
+            return GLib.SOURCE_REMOVE
+
+        import threading
+        threading.Thread(target=work, name="attach", daemon=True).start()
+
     def text(self) -> str:
         buf = self.reply_view.get_buffer()
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
 
+    def take_suggestion(self) -> bool:
+        """Put Claude's suggested prompt in the box, as Tab does in the
+        terminal. Sent with Enter like anything else you type."""
+        buf = self.reply_view.get_buffer()
+        if not self.suggested or buf.get_char_count():
+            return False
+        buf.set_text(self.suggested)
+        buf.place_cursor(buf.get_end_iter())
+        self.reply_view.grab_focus()
+        return True
+
     def _reply_key(self, _controller, keyval, _code, state) -> bool:
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab) and not shift \
+                and self.take_suggestion():
+            return True
+        if ctrl and keyval in (Gdk.KEY_v, Gdk.KEY_V):
+            # A file or an image goes up to the chat's server and its path
+            # goes in the box; text pastes as text.
+            clipboard = self.reply_view.get_clipboard()
+            return attach.from_clipboard(clipboard, self.attach)
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and not shift:
             self.send()
             return True
@@ -273,6 +441,10 @@ class ChatChrome:
         self.sending = True
         self.reply_note.set_text("Sending…")
         host, name = self.session.host, self.session.name
+        # Shown in the conversation at once, marked until Claude takes it in.
+        conv = getattr(self.session, "conv", None)
+        shown = conv.add_pending(text) if conv is not None else None
+        self.reply_view.get_buffer().set_text("")
 
         def work():
             try:
@@ -285,10 +457,14 @@ class ChatChrome:
             self.sending = False
             self.reply_note.set_text(
                 "Enter sends, Shift+Enter for a new line, Esc interrupts")
+            if conv is not None and shown is not None:
+                conv.pending_sent(shown, error)
             if error:
                 self.win.notice(f"Not sent: {error}")
+                buf = self.reply_view.get_buffer()
+                if not buf.get_char_count():
+                    buf.set_text(text)
             else:
-                self.reply_view.get_buffer().set_text("")
                 self.win.sent_to(self.cid)
             return GLib.SOURCE_REMOVE
 

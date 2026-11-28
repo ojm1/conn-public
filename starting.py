@@ -180,6 +180,10 @@ def start_script(text: str, folder: str, *, project: str, source: str,
     # The runner is written with a quoted heredoc, so $SHELL and $HOME in it
     # expand when it runs, on the server, not now. Its one line is fixed
     # text plus the slug, which the regex above confines to [a-z0-9-].
+    # set -m: job control, so Claude gets a process group of its own and is
+    # the pane's foreground command. Without it tmux names the pane after
+    # the shell around it, and Conn filed a chat it had just started as a
+    # plain shell (restore.py had the same fix).
     return f"""\
 fail() {{ echo "CONN_FAILED $*"; exit 3; }}
 command -v tmux >/dev/null 2>&1 || fail "tmux is not installed"
@@ -199,7 +203,7 @@ done
 cat > "$HOME/.conn/tasks/$s.md" <<'{task_mark}'
 {body}{task_mark}
 cat > "$HOME/.conn/tasks/$s.sh" <<'CONN_RUNNER'
-exec "${{SHELL:-/bin/sh}}" -lc '{run} -- "$(cat "$HOME/.conn/tasks/'"$(basename "$0" .sh)"'.md")"; exec "${{SHELL:-/bin/sh}}" -l'
+exec "${{SHELL:-/bin/sh}}" -lc 'set -m; {run} -- "$(cat "$HOME/.conn/tasks/'"$(basename "$0" .sh)"'.md")"; exec "${{SHELL:-/bin/sh}}" -l'
 CONN_RUNNER
 tmux new-session -d -s "$s" -c "$dir" "sh $HOME/.conn/tasks/$s.sh" \
   || fail "tmux would not start the session"
@@ -269,6 +273,26 @@ def send_text(host: str, session: str, text: str, timeout: float = 20) -> None:
     if done.returncode != 0:
         err = done.stderr.decode(errors="replace").strip()
         raise StartError(err.splitlines()[-1] if err else "send failed")
+
+
+def answer(host: str, session: str, key: str, timeout: float = 20) -> None:
+    """Press one of a prompt's numbered options in the session -- what the
+    Allow / Always / Deny buttons on a chat row do. Only a single digit,
+    the way Claude Code's prompts number their options."""
+    if not (len(key) == 1 and key.isdigit()):
+        raise StartError("not an option key")
+    where = shlex.quote(f"={session}:")
+    try:
+        done = subprocess.run(hosts.run_argv(host),
+                              input=f"tmux send-keys -t {where} {key}\n".encode(),
+                              capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise StartError(f"{host} did not answer in {int(timeout)}s")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StartError(str(exc))
+    if done.returncode != 0:
+        err = done.stderr.decode(errors="replace").strip()
+        raise StartError(err.splitlines()[-1] if err else "the key did not go")
 
 
 def interrupt(host: str, session: str, timeout: float = 20) -> None:

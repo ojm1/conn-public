@@ -91,6 +91,87 @@ def test_pick(T) -> None:
           T.records(["", "garbage", "[1,2]", '{"type":"x"}']) == [{"type": "x"}])
 
 
+def test_queued(T) -> None:
+    """A message sent while Claude was mid-turn, as Claude Code writes it
+    when it takes it in: an attachment, not a user record."""
+    queued = {"type": "attachment", "isSidechain": False,
+              "timestamp": "2026-11-26T11:58:07.241Z",
+              "attachment": {"type": "queued_command",
+                             "prompt": "also check the dimmers",
+                             "commandMode": "prompt",
+                             "origin": {"kind": "human"}, "humanTurn": True}}
+    reply = {"type": "assistant", "timestamp": "2026-11-26T11:58:30.000Z",
+             "message": {"id": "m1", "role": "assistant", "stop_reason": "end_turn",
+                         "content": [{"type": "text", "text": "Dimmers too."}]}}
+    got = T.conversation([queued, reply])
+    check("a message queued mid-turn reads as yours",
+          [(h["role"], h["text"]) for h in got]
+          == [("you", "also check the dimmers"), ("claude", "Dimmers too.")],
+          str(got))
+    other = dict(queued, attachment=dict(queued["attachment"],
+                                         commandMode="bash"))
+    check("a queued shell command is not a message",
+          [h["role"] for h in T.conversation([other])] == [])
+    import subprocess, tempfile, os
+    with tempfile.TemporaryDirectory() as d:
+        import json as _j
+        f = os.path.join(d, "t.jsonl")
+        with open(f, "w") as out:
+            for e in ({"type": "queue-operation", "content": "x"}, queued, reply):
+                out.write(_j.dumps(e) + "\n")
+        import re as _re
+        script = _re.search(r"\| awk '([^']*)'", T.SCRIPT).group(1)
+        kept = subprocess.run(["awk", script], stdin=open(f),
+                              capture_output=True, text=True).stdout
+    check("and the far side's filter lets it through",
+          "queued_command" in kept and "queue-operation" not in kept, kept[:200])
+
+
+def test_timeline(T) -> None:
+    """Claude's steps between your message and its answer: what it said
+    on the way to a tool, and a line per tool call."""
+    def you(text, ts):
+        return {"type": "user", "message": {"role": "user", "content": text},
+                "timestamp": ts, "origin": {"kind": "human"}}
+
+    def step(mid, text, tools, ts):
+        content = ([{"type": "text", "text": text}] if text else []) + [
+            {"type": "tool_use", "name": n, "input": i} for n, i in tools]
+        return {"type": "assistant", "timestamp": ts,
+                "message": {"id": mid, "role": "assistant",
+                            "stop_reason": "tool_use", "content": content}}
+    entries = [
+        you("check the logs", "2026-11-27T10:00:00Z"),
+        step("m1", "Looking at the logs.", [("Bash", {"command": "tail -n 50 x.log",
+                                                     "description": "Read the log"})],
+             "2026-11-27T10:00:05Z"),
+        step("m2", "", [("Read", {"file_path": "/srv/app/gui.py"})],
+             "2026-11-27T10:00:09Z"),
+        step("m3", "", [("Edit", {"file_path": "/srv/app/x.py"}),
+                        ("mcp__claude-in-chrome__navigate", {"url": "x"})],
+             "2026-11-27T10:00:12Z"),
+    ]
+    got = T.timeline(entries)
+    check("a turn in progress shows its steps, tool lines merged",
+          [(h["role"], h.get("step", False), h["text"], h.get("tools"))
+           for h in got] == [
+              ("you", False, "check the logs", None),
+              ("claude", True, "Looking at the logs.",
+               ["$ Read the log", "Read gui.py", "Edit x.py",
+                "claude-in-chrome navigate"])], str(got))
+    check("and the replies-only history leaves them out",
+          [h["role"] for h in T.conversation(entries)] == ["you"])
+    import json as _j, secrets as _s
+    token = _s.token_hex(4)
+    out = (f"###{token}:SESSION a56a6cc2-0d57-44e7-8063-b5af39c88262\n"
+           f"###{token}:STATUS busy\n###{token}:TAIL\n"
+           + "\n".join(_j.dumps(e) for e in entries) + "\n")
+    reply = T.parse(out, token)
+    check("mid-turn, with no finished answer read, the steps still come back",
+          reply is not None and reply.text == "" and reply.busy
+          and len(reply.timeline) == 2, repr(reply))
+
+
 def test_conversation(T) -> None:
     import json as _j
     def user(text, **extra):
@@ -290,6 +371,8 @@ def main() -> int:
     try:
         test_pick(T)
         test_conversation(T)
+        test_queued(T)
+        test_timeline(T)
         test_parse(T)
         test_fallback(T)
         test_lookup(T, tmp)
